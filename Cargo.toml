@@ -1,0 +1,19 @@
+[workspace]
+members = ["app"]
+resolver = "2"
+
+[package]
+name = "oztapm-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A faithful Rust port of the OZtapM/osu!lazer gameplay engine core"
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

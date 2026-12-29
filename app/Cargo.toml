@@ -1,0 +1,25 @@
+[package]
+name = "oztapm-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native high-frame-rate Rust client for the OZtapM engine port"
+
+[[bin]]
+name = "oztapm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+oztapm-engine = { path = ".." }
+pollster = "0.3"
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "flac"] }
+wgpu = "0.20"
+winit = "0.30"
+zip = { version = "2.6", default-features = false, features = ["deflate-flate2", "flate2"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
