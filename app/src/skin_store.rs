@@ -1,6 +1,5 @@
 //! Importing user-dropped `.osk` skin archives into OZtapM's own data folder.
 
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,16 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use zip::ZipArchive;
 
 pub fn user_skins_dir() -> Option<PathBuf> {
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("OZtapM").join("skins"));
-    }
-    if let Some(appdata) = env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("OZtapM").join("skins"));
-    }
-    env::current_exe()
-        .ok()?
-        .parent()
-        .map(|parent| parent.join("oztapm-skins"))
+    crate::storage::skins_dir()
 }
 
 pub fn import_osk(path: &Path) -> Result<PathBuf> {

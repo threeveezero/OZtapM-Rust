@@ -6,6 +6,7 @@ mod results;
 mod scene;
 mod skin;
 mod skin_store;
+mod storage;
 mod ui;
 
 use std::env;
@@ -46,6 +47,8 @@ use winit::window::{Fullscreen, Window, WindowId};
 use zip::ZipArchive;
 
 const DEFAULT_RESOLUTION: (u32, u32) = (1280, 720);
+const RATE_PRESETS: [f64; 6] = [0.50, 0.75, 1.00, 1.25, 1.50, 2.00];
+
 pub(crate) const RESOLUTIONS: [(u32, u32); 5] = [
     (1280, 720),
     (1600, 900),
@@ -187,6 +190,8 @@ struct Config {
     menu_fps_cap_explicit: bool,
     pacing_explicit: bool,
     auto: bool,
+    auto_explicit: bool,
+    rate_explicit: bool,
     skin: Option<PathBuf>,
     skin_explicit: bool,
     mods: GameplayMods,
@@ -209,7 +214,9 @@ impl Config {
             fps_cap_explicit: false,
             menu_fps_cap_explicit: false,
             pacing_explicit: false,
-            auto: true,
+            auto: false,
+            auto_explicit: false,
+            rate_explicit: false,
             skin: default_skin(),
             skin_explicit: false,
             mods: GameplayMods::default(),
@@ -323,8 +330,14 @@ impl Config {
                     config.fullscreen = false;
                     config.fullscreen_explicit = true;
                 }
-                "--play" => config.auto = false,
-                "--auto" => config.auto = true,
+                "--play" => {
+                    config.auto = false;
+                    config.auto_explicit = true;
+                }
+                "--auto" => {
+                    config.auto = true;
+                    config.auto_explicit = true;
+                }
                 "--rate" => {
                     let value = args
                         .next()
@@ -333,6 +346,7 @@ impl Config {
                         .parse::<f64>()
                         .with_context(|| format!("invalid rate {value:?}"))?;
                     config.mods.rate = rate.clamp(MIN_RATE, MAX_RATE);
+                    config.rate_explicit = true;
                 }
                 "--mods" => {
                     let value = args
@@ -350,9 +364,18 @@ impl Config {
                             "NF" | "NOFAIL" => config.mods.no_fail = true,
                             "SD" | "SUDDENDEATH" => config.mods.sudden_death = true,
                             "PF" | "PERFECT" => config.mods.perfect = true,
-                            "DT" | "NC" | "NIGHTCORE" => config.mods.rate = 1.5,
-                            "HT" | "DC" | "DAYCORE" => config.mods.rate = 0.75,
-                            "AT" | "AUTO" => config.auto = true,
+                            "DT" | "NC" | "NIGHTCORE" => {
+                                config.mods.rate = 1.5;
+                                config.rate_explicit = true;
+                            }
+                            "HT" | "DC" | "DAYCORE" => {
+                                config.mods.rate = 0.75;
+                                config.rate_explicit = true;
+                            }
+                            "AT" | "AUTO" => {
+                                config.auto = true;
+                                config.auto_explicit = true;
+                            }
                             other => {
                                 return Err(anyhow!(
                                     "unknown mod {other:?} (supported: NF, SD, PF, DT/NC, HT/DC, AT)"
@@ -364,8 +387,14 @@ impl Config {
                 "--nf" | "--no-fail" => config.mods.no_fail = true,
                 "--sd" | "--sudden-death" => config.mods.sudden_death = true,
                 "--pf" | "--perfect" => config.mods.perfect = true,
-                "--dt" | "--double-time" => config.mods.rate = 1.5,
-                "--ht" | "--half-time" => config.mods.rate = 0.75,
+                "--dt" | "--double-time" => {
+                    config.mods.rate = 1.5;
+                    config.rate_explicit = true;
+                }
+                "--ht" | "--half-time" => {
+                    config.mods.rate = 0.75;
+                    config.rate_explicit = true;
+                }
                 other if config.map.is_none() && !other.starts_with('-') => {
                     config.map = Some(PathBuf::from(other));
                 }
@@ -407,7 +436,7 @@ fn print_help() {
     println!("      --vsync | --mailbox shortcuts for --pacing");
     println!("      --uncapped          shortcut for --fps-cap=unlimited");
     println!("      --fps N             alias for --fps-cap N (0 = unlimited)");
-    println!("      --play              start in manual play mode (default is autoplay)");
+    println!("      --play              start in manual play mode (default)");
     println!("      --auto              start in autoplay mode");
     println!("      --mods LIST         gameplay mods: NF, SD, PF, DT/NC, HT/DC, AT");
     println!("      --rate N            gameplay rate 0.50..2.00 (DT=1.5, HT=0.75)");
@@ -417,6 +446,7 @@ fn print_help() {
     println!();
     println!("Controls:");
     println!("  S       settings from the main menu");
+    println!("  M       mode / speed selector from the main menu or song select");
     println!("  Esc     pause/resume in gameplay, back in menus, quit from the main menu");
     println!("  F1      cycle resolution");
     println!("  F11     toggle fullscreen");
@@ -743,6 +773,7 @@ enum Screen {
     SongSelect,
     Settings,
     KeyBinds,
+    ModeSelect,
     SkinPrompt,
     Gameplay,
 }
@@ -755,6 +786,8 @@ pub(crate) struct Settings {
     pub(crate) menu_fps_cap: u32,
     pub(crate) pacing: PacingMode,
     pub(crate) fullscreen: bool,
+    pub(crate) auto_play: bool,
+    pub(crate) rate: f64,
     pub(crate) skin: Option<PathBuf>,
     pub(crate) keybinds_4k: [KeyCode; 4],
     pub(crate) keybinds_7k: [KeyCode; 7],
@@ -769,6 +802,8 @@ impl Default for Settings {
             menu_fps_cap: DEFAULT_MENU_FPS_CAP,
             pacing: PacingMode::LowLatency,
             fullscreen: false,
+            auto_play: false,
+            rate: 1.0,
             skin: None,
             keybinds_4k: KEYS_4K,
             keybinds_7k: KEYS_7K,
@@ -827,6 +862,16 @@ impl Settings {
                         settings.fullscreen = parsed;
                     }
                 }
+                "auto_play" => {
+                    if let Ok(parsed) = value.parse::<bool>() {
+                        settings.auto_play = parsed;
+                    }
+                }
+                "rate" => {
+                    if let Ok(parsed) = value.parse::<f64>() {
+                        settings.rate = parsed.clamp(MIN_RATE, MAX_RATE);
+                    }
+                }
                 "skin" => {
                     let path = PathBuf::from(value);
                     if path.join("skin.ini").is_file() {
@@ -878,6 +923,12 @@ impl Settings {
             }
             self.pacing = config.pacing;
         }
+        if config.auto_explicit {
+            self.auto_play = config.auto;
+        }
+        if config.rate_explicit {
+            self.rate = config.mods.rate;
+        }
         if config.skin_explicit {
             self.skin = config.skin.clone();
         }
@@ -911,7 +962,7 @@ impl Settings {
             .map(|path| path.display().to_string())
             .unwrap_or_default();
         let text = format!(
-            "scroll_speed={}\nresolution={}x{}\nfps_cap={}\nmenu_fps_cap={}\npacing={}\nfullscreen={}\nskin={}\nkeys_4k={}\nkeys_7k={}\n",
+            "scroll_speed={}\nresolution={}x{}\nfps_cap={}\nmenu_fps_cap={}\npacing={}\nfullscreen={}\nauto_play={}\nrate={}\nskin={}\nkeys_4k={}\nkeys_7k={}\n",
             self.scroll_speed,
             self.resolution.0,
             self.resolution.1,
@@ -919,6 +970,8 @@ impl Settings {
             self.menu_fps_cap,
             self.pacing.config_name(),
             self.fullscreen,
+            self.auto_play,
+            self.rate,
             skin,
             keys_4k,
             keys_7k
@@ -941,16 +994,7 @@ impl Settings {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("OZtapM").join("settings.ini"));
-    }
-    if let Some(appdata) = env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("OZtapM").join("settings.ini"));
-    }
-    env::current_exe()
-        .ok()?
-        .parent()
-        .map(|parent| parent.join("oztapm-settings.ini"))
+    storage::settings_file()
 }
 
 fn parse_key_list(value: &str, expected: usize) -> Option<Vec<KeyCode>> {
@@ -1200,6 +1244,7 @@ struct App {
     pending_skin: Option<PathBuf>,
     skin_prompt_return: Screen,
     resume_after_skin_prompt: bool,
+    mode_return_screen: Screen,
     last_frame: Option<Instant>,
     skin: Option<Skin>,
     skin_folder: Option<PathBuf>,
@@ -1314,6 +1359,7 @@ impl App {
             pending_skin: None,
             skin_prompt_return: Screen::MainMenu,
             resume_after_skin_prompt: false,
+            mode_return_screen: Screen::MainMenu,
             last_frame: None,
             skin,
             skin_folder,
@@ -1366,7 +1412,7 @@ impl App {
         self.clamp_selection();
         let background = match self.screen {
             Screen::MainMenu | Screen::Settings | Screen::KeyBinds | Screen::SkinPrompt => None,
-            Screen::SongSelect => self
+            Screen::SongSelect | Screen::ModeSelect => self
                 .library
                 .difficulty(self.selected_pack, self.selected_difficulty)
                 .and_then(|difficulty| difficulty.background_path.clone()),
@@ -1652,6 +1698,33 @@ impl App {
                 self.keybind_notice = None;
                 self.rebuild_ui();
             }
+            UiAction::OpenModeSelect => {
+                if self.screen != Screen::ModeSelect {
+                    self.mode_return_screen = self.screen;
+                    self.screen = Screen::ModeSelect;
+                    self.rebuild_ui();
+                }
+            }
+            UiAction::SetManualPlay => {
+                self.set_play_mode(false);
+                self.rebuild_ui();
+            }
+            UiAction::SetAutoPlay => {
+                self.set_play_mode(true);
+                self.rebuild_ui();
+            }
+            UiAction::RateStepDown => {
+                self.step_play_rate(-1);
+                self.rebuild_ui();
+            }
+            UiAction::RateStepUp => {
+                self.step_play_rate(1);
+                self.rebuild_ui();
+            }
+            UiAction::ModeSelectBack => {
+                self.screen = self.mode_return_screen;
+                self.rebuild_ui();
+            }
             UiAction::Quit => event_loop.exit(),
             UiAction::ScrollSpeedDown => {
                 self.change_scroll_speed(-1.0);
@@ -1821,6 +1894,8 @@ impl App {
             "SETTINGS"
         } else if self.screen == Screen::KeyBinds {
             "KEY BINDS"
+        } else if self.screen == Screen::ModeSelect {
+            "MODE / SPEED"
         } else if self.screen == Screen::SkinPrompt {
             "ADD SKIN"
         } else if self.failed {
@@ -2002,6 +2077,9 @@ impl App {
             audio.set_speed(new_rate);
             audio.resync(current_time);
         }
+        self.settings.rate = new_rate;
+        self.config.mods.rate = new_rate;
+        self.settings.save();
         self.update_title();
     }
 
@@ -2095,12 +2173,46 @@ impl App {
             PlayMode::Auto => PlayMode::Play,
             PlayMode::Play => PlayMode::Auto,
         };
+        self.settings.auto_play = self.mode == PlayMode::Auto;
+        self.config.auto = self.settings.auto_play;
+        self.settings.save();
         self.restart_playback();
         println!(
             "mode: {} (restarted; map time {:.0} ms)",
             self.mode.label(),
             self.song_start
         );
+    }
+
+    fn set_play_mode(&mut self, auto_play: bool) {
+        self.mode = if auto_play {
+            PlayMode::Auto
+        } else {
+            PlayMode::Play
+        };
+        self.settings.auto_play = auto_play;
+        self.config.auto = auto_play;
+        self.settings.save();
+        self.update_title();
+    }
+
+    fn step_play_rate(&mut self, delta: i32) {
+        let index = RATE_PRESETS
+            .iter()
+            .position(|rate| (rate - self.mods.rate).abs() < 0.001);
+        let next = match index {
+            Some(index) => {
+                (index as i32 + delta).rem_euclid(RATE_PRESETS.len() as i32) as usize
+            }
+            None if delta > 0 => 0,
+            None => RATE_PRESETS.len() - 1,
+        };
+        let rate = RATE_PRESETS[next];
+        self.mods.rate = rate;
+        self.settings.rate = rate;
+        self.config.mods.rate = rate;
+        self.settings.save();
+        self.update_title();
     }
 
     fn manual_column_for_key(&self, key: KeyCode) -> Option<usize> {
@@ -2207,6 +2319,9 @@ impl App {
         }
 
         println!("OZtapM Rust");
+        if let Some(root) = storage::data_root() {
+            println!("data: {}", root.display());
+        }
         println!("map: {}", self.label);
         println!(
             "resolution: {}x{}, scroll speed: {:.1}, rate: {:.2}x, mods: [{}], mode: {}, frame caps: gameplay {}, menu {}, pacing {}",
@@ -2228,7 +2343,7 @@ impl App {
             },
             self.settings.pacing.label()
         );
-        println!("controls: S settings (menu), Esc pause/back, F1 resolution, F11 fullscreen, [ / ] scroll speed, , / . rate, Tab Auto/Play");
+        println!("controls: M mode/speed, S settings (menu), Esc pause/back, F1 resolution, F11 fullscreen, [ / ] scroll speed, , / . rate, Tab Auto/Play");
 
         if self.mode == PlayMode::Play {
             if let Some(keys) = manual_keys(self.play_state.beatmap().total_columns()) {
@@ -2348,6 +2463,8 @@ impl App {
                     Screen::MainMenu => ui::build_main_menu(
                         assets,
                         &self.library,
+                        self.mode == PlayMode::Auto,
+                        self.mods.rate,
                         width as f32,
                         height as f32,
                     ),
@@ -2370,6 +2487,13 @@ impl App {
                         &self.settings,
                         self.capturing_key,
                         self.keybind_notice.as_deref(),
+                        width as f32,
+                        height as f32,
+                    ),
+                    Screen::ModeSelect => ui::build_mode_select(
+                        assets,
+                        self.mode == PlayMode::Auto,
+                        self.mods.rate,
                         width as f32,
                         height as f32,
                     ),
@@ -2525,6 +2649,10 @@ impl ApplicationHandler for App {
                                     self.rebuild_ui();
                                 }
                                 Screen::SkinPrompt => self.finish_skin_prompt(false),
+                                Screen::ModeSelect => {
+                                    self.screen = self.mode_return_screen;
+                                    self.rebuild_ui();
+                                }
                                 Screen::Gameplay => {
                                     if self.results.is_some() {
                                         self.go_to_main_menu();
@@ -2544,6 +2672,13 @@ impl ApplicationHandler for App {
                                 && character.as_str().eq_ignore_ascii_case("s") =>
                         {
                             self.handle_ui_action(UiAction::OpenSettings, event_loop);
+                            return;
+                        }
+                        Key::Character(character)
+                            if matches!(self.screen, Screen::MainMenu | Screen::SongSelect)
+                                && character.as_str().eq_ignore_ascii_case("m") =>
+                        {
+                            self.handle_ui_action(UiAction::OpenModeSelect, event_loop);
                             return;
                         }
                         Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
@@ -2719,6 +2854,8 @@ fn main() -> Result<()> {
     config.fps_cap = settings.fps_cap;
     config.menu_fps_cap = settings.menu_fps_cap;
     config.pacing = settings.pacing;
+    config.auto = settings.auto_play;
+    config.mods.rate = settings.rate;
 
     // A saved, imported skin wins over the bundled default unless the user
     // explicitly passed --skin for this launch.
@@ -2814,5 +2951,7 @@ mod tests {
         assert!(FPS_CAPS.contains(&0));
         assert_eq!(Settings::default().fps_cap, DEFAULT_FPS_CAP);
         assert_eq!(Settings::default().menu_fps_cap, DEFAULT_MENU_FPS_CAP);
+        assert!(!Settings::default().auto_play);
+        assert!((Settings::default().rate - 1.0).abs() < 1e-9);
     }
 }

@@ -8,7 +8,7 @@ This is not mini-osu and does not reuse mini-osu code. The port is being built d
 
 ## Ready-to-run Windows build
 
-The repository includes a ready-to-run Windows x64 build at `oztapm.exe` plus the bundled `assets/maps` and `skins/foxy2920` folders. On another Windows PC, download the repository ZIP, extract it, and run `oztapm.exe`; Rust and the .NET SDK are not required. The app's own settings, imported maps, and imported skins are stored under `%LOCALAPPDATA%\OZtapM` and never in `%APPDATA%\osu`.
+The repository includes a ready-to-run Windows x64 build at `oztapm.exe` plus the bundled `assets/maps` and `skins/foxy2920` folders. On another Windows PC, download the repository ZIP, extract it, and run `oztapm.exe`; Rust and the .NET SDK are not required. The app's own settings, imported maps, and imported skins are stored under `%LOCALAPPDATA%\OZtapM` (with an automatic portable fallback if that is not writable) and never in `%APPDATA%\osu`.
 
 ## Current progress
 
@@ -55,19 +55,25 @@ cargo build -p oztapm-app --release
 .\target\release\oztapm.exe --map "path\to\pack.osz" --map-entry "Regular" --resolution 1280x720 --scroll-speed 29
 ```
 
-With no `--map`, the client opens the **song library** instead of scanning the user's osu! songs. Four packs ship under `assets/maps`: `Dan ~ REFORM ~ FINAL` (4K ETA/ZETA), `4K LN Dan Courses v2 - Level 1` (4K 1st-4th Dan), `4K LN Dan Courses - EXTRA` (4K 17th Dan), and `7K Dan Course - Dan Phase IV` (7K LN/Regular). More songs can be added at runtime by dragging `.osz` or `.osu` files onto the window. The start screen has Play, Settings, and Quit; Play opens the song/difficulty picker, which shows the selected difficulty's background and uses the skin's menu/pause art. The song list and difficulty list scroll around the current selection (five rows at a time), so imported maps remain reachable as the library grows. Starting a song shows that background behind the falling-note playfield. The bundled packs are extracted into `assets/maps`; the app never reads `%APPDATA%\osu` or the user's osu! song library.
+With no `--map`, the client opens the **song library** instead of scanning the user's osu! songs. Five packs ship under `assets/maps`: `Dan ~ REFORM ~ FINAL` (4K ETA/ZETA), `4K LN Dan Courses v2 - Level 1` (4K 1st-4th Dan), `4K LN Dan Courses - EXTRA` (4K 17th Dan), `4K LN Dan Courses v2 ~ Stage 3 Map Pack ~` (4K, 17 difficulties), and `7K Dan Course - Dan Phase IV` (7K LN/Regular). More songs can be added at runtime by dragging `.osz` or `.osu` files onto the window. The start screen has Play, Settings, and Quit; Play opens the song/difficulty picker, which shows the selected difficulty's background and uses the skin's menu/pause art. The song list and difficulty list scroll around the current selection (five rows at a time), so imported maps remain reachable as the library grows. Starting a song shows that background behind the falling-note playfield. The bundled packs are extracted into `assets/maps`; the app never reads `%APPDATA%\osu` or the user's osu! song library.
 
 Drag-and-drop support:
 
-- `.osz` beatmap archives or standalone `.osu` files are imported immediately into `%LOCALAPPDATA%\OZtapM\maps` and selected in the song picker. A standalone `.osu` also copies its referenced audio and background image.
-- `.osk` skin archives show an **Add skin?** prompt with Add and Cancel. Add extracts the skin into `%LOCALAPPDATA%\OZtapM\skins`, switches to it immediately, and saves it as the active skin. Skins lacking menu/pause art fall back to the bundled foxy2920 menu/pause assets.
+- `.osz` beatmap archives or standalone `.osu` files are imported immediately into the OZtapM data folder's `maps` directory and selected in the song picker. A standalone `.osu` also copies its referenced audio and background image.
+- `.osk` skin archives show an **Add skin?** prompt with Add and Cancel. Add extracts the skin into the data folder's `skins` directory, switches to it immediately, and saves it as the active skin. Skins lacking menu/pause art fall back to the bundled foxy2920 menu/pause assets.
 - Imported maps and the active imported skin are loaded on the next launch. Always `.osz`/`.osu`/`.osk`; the app never scans or modifies the user's osu! installation.
+
+The data folder is `%LOCALAPPDATA%\OZtapM` when writable. If Windows denies that location (sandboxed sessions, locked-down profiles, or portable setups), OZtapM falls back automatically to `oztapm-data` next to `oztapm.exe`, then the current directory, then `%TEMP%\OZtapM`; settings, imported songs, and imported skins all use the same resolved folder. The startup log prints the actual `data:` path.
 
 The ordinary UI uses the bundled **DejaVu Sans** font (normal sans-serif text, not the old 5×7 pixel font) for the title, menus, song picker, settings, key binds, skin prompt, and pause-screen English labels. The font and its `LICENSE_DEJAVU` file are embedded from `app/assets/fonts`. The skin's own score/combo/accuracy/judgement glyphs remain untouched during gameplay.
 
 The client still accepts an extracted `.osu` or an `.osz` archive directly; multi-difficulty archives can be filtered with `--map-entry TEXT` (matched against the `.osu` filename). The archive is extracted into a local cache and its `AudioFilename` is played through the default audio output with the gameplay clock. Extracted `.osu` files use their sibling audio file. Supported map audio formats are MP3, OGG/Vorbis, and FLAC; the built-in fallback demo has no audio file.
 
 In gameplay, `Esc` pauses the game and shows the skin's pause overlay with Resume (Continue), Retry, and Main Menu; `Esc` again resumes. The pause overlay also lists English labels alongside the skin's pause art. The pause menu stops map audio and freezes the map clock; resuming re-seeks audio to the frozen map time.
+
+### Mode and speed
+
+The default is **manual play at 1.00x** — the game no longer starts in Auto mode. Open **Mode / Speed** from the main menu, the song-select screen, or with `M`. The screen has explicit **Manual** and **Auto** buttons and a speed selector cycling `0.50x`, `0.75x` (HT / slow), `1.00x` (normal), `1.25x`, `1.50x` (DT / fast), and `2.00x`. The choice is saved and used by the next song. Auto remains available for watching or demonstration; manual uses the 4K/7K key binds. `Tab` still toggles Auto/Play live in gameplay and now also persists that choice, while `,` / `.` fine-tune the rate by 0.05x. The CLI equivalents are `--play` (the default), `--auto`, `--rate N`, `--dt`, and `--ht`.
 
 ### Settings
 
@@ -78,12 +84,12 @@ In gameplay, `Esc` pauses the game and shows the skin's pause overlay with Resum
 - **Resolution**: cycle `1280x720`, `1600x900`, `1920x1080`, `2560x1440`, and `3840x2160`; windowed resolutions resize immediately.
 - **Frame cap**: cycle `Unlimited`, `60`, `120`, `144`, `240` (default), `360`, `480`, and `1000` FPS. `Unlimited` selects the unlocked immediate present mode.
 - **Pacing**: cycle `Low latency`, `VSync`, and `Mailbox`. Low latency uses `Immediate` when capped and `Immediate`/unlocked when uncapped; VSync uses `Fifo`; Mailbox uses `Mailbox` with fallbacks. Selecting VSync or Mailbox from Unlimited starts from the 240 FPS cap so there is a budget to pace against.
-- **Menu cap**: cycle `30`, `60` (default), `120`, and `Off`. Menus, song select, settings, pause, and results use this separate idle cap; `Off` falls back to the gameplay cap. Both caps being `Unlimited`/`Off` gives fully uncapped menus too.
-
-The capped pacer sleeps for most of the frame interval and spins for the final 0.5 ms, using a Windows high-resolution waitable timer rather than the coarse default sleep. The pacer starts each frame from its start time, so render time is inside the frame budget. The song clock and audio seek use their own wall-clock/decoder timing, and input events are judged with `Instant`-based map time, so changing any cap does not change scroll speed, hit windows, or judgement. `0` means uncapped; `fps_cap = 0` always forces an unlocked immediate present mode and normalises pacing to low latency.
+- **Menu cap**: cycle `30`, `60` (default), `120`, and `Off`. Menus, song select, settings, mode/speed, pause, and results use this separate idle cap; `Off` falls back to the gameplay cap. Both caps being `Unlimited`/`Off` gives fully uncapped menus too.
 - **Display**: toggle windowed / borderless fullscreen. `F11` still toggles at any time.
 
-Settings are saved to `%LOCALAPPDATA%\OZtapM\settings.ini` (falling back to `%APPDATA%\OZtapM\settings.ini`, then the executable folder). Saved settings are used at startup; explicit command-line flags override them for that launch. This is OZtapM's own file and never reads/writes `%APPDATA%\osu`.
+The capped pacer sleeps for most of the frame interval and spins for the final 0.5 ms, using a Windows high-resolution waitable timer rather than the coarse default sleep. The pacer starts each frame from its start time, so render time is inside the frame budget. The song clock and audio seek use their own wall-clock/decoder timing, and input events are judged with `Instant`-based map time, so changing any cap does not change scroll speed, hit windows, or judgement. `0` means uncapped; `fps_cap = 0` always forces an unlocked immediate present mode and normalises pacing to low latency.
+
+Settings are saved to the OZtapM data folder's `settings.ini` (the same resolved folder used for imported maps and skins; see the fallback note above). Saved settings are used at startup; explicit command-line flags override them for that launch. This is OZtapM's own file and never reads/writes `%APPDATA%\osu`.
 
 Frame-pacing CLI examples (config-file keys: `fps_cap`, `menu_fps_cap`, `pacing`):
 
@@ -107,16 +113,17 @@ Controls:
 - `F11`: toggle borderless fullscreen.
 - `[` / `]`: decrease/increase mania scroll speed.
 - `,` / `.`: decrease/increase gameplay rate within 0.50x–2.00x.
-- `Tab`: restart and toggle Auto / Play mode (also restarts after a failure).
+- `Tab`: restart and toggle Auto / Play mode (also restarts after a failure); the selected mode is saved.
+- `M`: open Mode / Speed from the main menu or song select.
 - `D F J K`: 4K manual keys. Standard 5K–8K layouts are mapped as well.
 - `S`: open Settings from the main menu.
-- `Esc`: pause/resume during gameplay, back in song select/settings/key binds, and quit from the main menu (or return to the main menu from results).
+- `Esc`: pause/resume during gameplay, back in song select/settings/key binds/mode, and quit from the main menu (or return to the main menu from results).
 - In song select: Up/Down selects a song, Left/Right selects a difficulty, Enter plays, Esc goes back. Mouse clicks work on the same controls.
 - In the pause menu: Esc resumes, R retries, M returns to the main menu, or click the corresponding skin button.
 
 Renderer properties:
 
-- Gameplay is one render pass; coloured quads and, when a skin is loaded, one textured vertex buffer using a single skin atlas texture. Menus, song select, and settings use a separate lazily built UI atlas; a paused game adds one foreground UI pass, and the playfield background is a separate full-screen UI layer. No MSAA, depth, post-processing, or particles.
+- Gameplay is one render pass; coloured quads and, when a skin is loaded, one textured vertex buffer using a single skin atlas texture. Menus, song select, settings, and mode/speed use a separate lazily built UI atlas; a paused game adds one foreground UI pass, and the playfield background is a separate full-screen UI layer. No MSAA, depth, post-processing, or particles.
 - The surface requests per the selected pacing mode (`Immediate` for low-latency/uncapped when available, `Fifo` for VSync, `Mailbox` for mailbox) and the loop runs with `ControlFlow::Poll`. The default is 240 FPS gameplay / 60 FPS menus; the explicit uncapped mode (`--fps-cap=unlimited` or `--uncapped`, with `--menu-fps-cap=0` to uncap menus too) uses the unlocked immediate present mode.
 - Capped mode uses the hybrid pacer: sleep most of the frame, then spin the final 0.5 ms. A Windows high-resolution waitable timer avoids coarse millisecond sleeps. Uncapped mode skips the pacer entirely.
 - Low-power adapter preference and one in-flight frame are requested.
@@ -124,7 +131,7 @@ Renderer properties:
 - Map audio is decoded with Symphonia and played through Rodio/CPAL. Playback is seeked to the current map time at start/restart, follows live rate changes, and stops when the results screen appears.
 - Once a long note's head is hit, its hit position stays pinned to the judgement line and the body clips against that line while the tail approaches it, matching lazer's held-hold masking instead of letting the head continue through the line.
 
-The client now judges manual and Auto play through the same mania state, hides judged notes, and shows live health, score/accuracy/combo, rate, and mods in the title; the playfield itself shows the skin's score, accuracy, combo, and hit judgements. 7K maps use the skin's 7K mania section (keys, notes, judgements, and HUD) and map audio plays in sync. The start screen, song picker, per-song backgrounds, background-behind-playfield, pause overlay, settings screen (scroll speed, 4K/7K key binds, resolution, frame cap, pacing, menu cap, windowed/fullscreen), `.osz`/`.osu` map import, and `.osk` skin import are implemented. Background brightness, mouse/tablet sensitivity/flip/aspect, and remaining mod/ruleset parity are still pending.
+The client now judges manual and Auto play through the same mania state, hides judged notes, and shows live health, score/accuracy/combo, rate, and mods in the title; the playfield itself shows the skin's score, accuracy, combo, and hit judgements. 7K maps use the skin's 7K mania section (keys, notes, judgements, and HUD) and map audio plays in sync. The start screen, song picker, manual-by-default mode and speed selector (Manual/Auto, slow/HT/normal/fast/DT), per-song backgrounds, background-behind-playfield, pause overlay, settings screen (scroll speed, 4K/7K key binds, resolution, frame cap, pacing, menu cap, windowed/fullscreen), `.osz`/`.osu` map import, and `.osk` skin import are implemented. Background brightness, mouse/tablet sensitivity/flip/aspect, and remaining mod/ruleset parity are still pending.
 
 ## Verify
 

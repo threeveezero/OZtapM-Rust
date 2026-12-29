@@ -76,6 +76,12 @@ pub enum UiAction {
     KeyBindsBack,
     SkinImportAccept,
     SkinImportCancel,
+    OpenModeSelect,
+    SetManualPlay,
+    SetAutoPlay,
+    RateStepDown,
+    RateStepUp,
+    ModeSelectBack,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,7 +351,14 @@ fn fit_text_size(assets: &UiAssets, text: &str, max_width: f32, max_height: f32)
         .max(8.0)
 }
 
-pub fn build_main_menu(assets: &UiAssets, library: &Library, width: f32, height: f32) -> UiFrame {
+pub fn build_main_menu(
+    assets: &UiAssets,
+    library: &Library,
+    auto_play: bool,
+    rate: f64,
+    width: f32,
+    height: f32,
+) -> UiFrame {
     let mut ui = Ui::new(
         width,
         height,
@@ -361,13 +374,26 @@ pub fn build_main_menu(assets: &UiAssets, library: &Library, width: f32, height:
         assets,
         "OZtapM",
         683.0,
-        102.0,
-        88.0,
+        82.0,
+        84.0,
         [1.0, 1.0, 1.0, 1.0],
+    );
+    draw_text_centered(
+        &mut ui,
+        assets,
+        &format!(
+            "MODE: {}   SPEED: {:.2}X",
+            if auto_play { "AUTO" } else { "MANUAL" },
+            rate
+        ),
+        683.0,
+        188.0,
+        22.0,
+        assets.active_text,
     );
 
     let mut hotspots = Vec::new();
-    let play = (483.0, 292.0, 400.0, 84.0);
+    let play = (483.0, 238.0, 400.0, 76.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -380,7 +406,20 @@ pub fn build_main_menu(assets: &UiAssets, library: &Library, width: f32, height:
     );
     hotspots.push(hotspot(&ui, UiAction::PlayGame, play));
 
-    let settings = (483.0, 406.0, 400.0, 84.0);
+    let mode = (483.0, 328.0, 400.0, 76.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        mode.0,
+        mode.1,
+        mode.2,
+        mode.3,
+        "MODE / SPEED",
+        false,
+    );
+    hotspots.push(hotspot(&ui, UiAction::OpenModeSelect, mode));
+
+    let settings = (483.0, 418.0, 400.0, 76.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -393,7 +432,7 @@ pub fn build_main_menu(assets: &UiAssets, library: &Library, width: f32, height:
     );
     hotspots.push(hotspot(&ui, UiAction::OpenSettings, settings));
 
-    let quit = (483.0, 520.0, 400.0, 84.0);
+    let quit = (483.0, 508.0, 400.0, 76.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -410,11 +449,11 @@ pub fn build_main_menu(assets: &UiAssets, library: &Library, width: f32, height:
         &mut ui,
         assets,
         &format!(
-            "{} SONGS LOADED   -   DROP .OSZ / .OSK TO ADD   -   S SETTINGS",
+            "{} SONGS LOADED   -   DROP .OSZ / .OSK TO ADD   -   S SETTINGS   -   M MODE",
             library.packs.len()
         ),
         683.0,
-        680.0,
+        660.0,
         16.0,
         [0.75, 0.78, 0.84, 1.0],
     );
@@ -614,6 +653,18 @@ pub fn build_song_select(
         false,
     );
     hotspots.push(hotspot(&ui, UiAction::BackToMenu, back));
+    let mode = (660.0, 602.0, 286.0, 56.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        mode.0,
+        mode.1,
+        mode.2,
+        mode.3,
+        "MODE / SPEED",
+        false,
+    );
+    hotspots.push(hotspot(&ui, UiAction::OpenModeSelect, mode));
 
     draw_text(
         &mut ui,
@@ -788,6 +839,136 @@ pub fn build_settings(
         scene: ui.into_scene(),
         hotspots,
     }
+}
+
+pub fn build_mode_select(
+    assets: &UiAssets,
+    auto_play: bool,
+    rate: f64,
+    width: f32,
+    height: f32,
+) -> UiFrame {
+    let mut ui = Ui::new(
+        width,
+        height,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        Some(assets.white.uv),
+    );
+    ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "MODE / SPEED",
+        683.0,
+        50.0,
+        48.0,
+        assets.active_text,
+    );
+    ui.rect(200.0, 160.0, 966.0, 400.0, [0.02, 0.02, 0.03, 0.62]);
+
+    let mut hotspots = Vec::new();
+    draw_label(&mut ui, assets, "PLAY MODE", 210.0);
+    let manual = (520.0, 214.0, 196.0, 72.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        manual.0,
+        manual.1,
+        manual.2,
+        manual.3,
+        "MANUAL",
+        !auto_play,
+    );
+    hotspots.push(hotspot(&ui, UiAction::SetManualPlay, manual));
+    let automatic = (736.0, 214.0, 196.0, 72.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        automatic.0,
+        automatic.1,
+        automatic.2,
+        automatic.3,
+        "AUTO",
+        auto_play,
+    );
+    hotspots.push(hotspot(&ui, UiAction::SetAutoPlay, automatic));
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "MANUAL USES YOUR KEY BINDS. AUTO PLAYS EVERY NOTE FOR YOU.",
+        683.0,
+        300.0,
+        17.0,
+        [0.78, 0.82, 0.90, 1.0],
+    );
+
+    draw_label(&mut ui, assets, "SPEED", 350.0);
+    draw_stepper(
+        &mut ui,
+        assets,
+        350.0,
+        &rate_label(rate),
+        &mut hotspots,
+        UiAction::RateStepDown,
+        UiAction::RateStepUp,
+    );
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "SLOW: HT 0.75X   -   NORMAL: 1.00X   -   FAST: DT 1.50X",
+        683.0,
+        438.0,
+        17.0,
+        [0.78, 0.82, 0.90, 1.0],
+    );
+
+    let back = (483.0, 598.0, 400.0, 72.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        back.0,
+        back.1,
+        back.2,
+        back.3,
+        "BACK",
+        false,
+    );
+    hotspots.push(hotspot(&ui, UiAction::ModeSelectBack, back));
+
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "MODE AND SPEED ARE SAVED FOR THE NEXT SONG",
+        683.0,
+        712.0,
+        15.0,
+        [0.75, 0.78, 0.84, 1.0],
+    );
+    UiFrame {
+        scene: ui.into_scene(),
+        hotspots,
+    }
+}
+
+fn rate_label(rate: f64) -> String {
+    let name = if rate < 0.999 {
+        if (rate - 0.75).abs() < 0.001 {
+            "HT"
+        } else {
+            "SLOW"
+        }
+    } else if rate > 1.001 {
+        if (rate - 1.5).abs() < 0.001 {
+            "DT"
+        } else {
+            "FAST"
+        }
+    } else {
+        "NORMAL"
+    };
+    format!("{rate:.2}X {name}")
 }
 
 pub fn build_keybinds(

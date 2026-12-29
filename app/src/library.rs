@@ -71,10 +71,19 @@ impl Library {
             collect_osu_files(&directory, &mut files);
             files.sort();
 
-            let difficulties: Vec<SongDifficulty> = files
+            let mut difficulties: Vec<SongDifficulty> = files
                 .into_iter()
                 .filter_map(|path| scan_osu_metadata(&path))
                 .collect();
+            // Keep placeholder "Delete" charts at the end so a pack opens on
+            // a real difficulty instead of a mostly empty chart.
+            difficulties.sort_by(|left, right| {
+                let left_deleted = left.version.to_ascii_lowercase().contains("delete");
+                let right_deleted = right.version.to_ascii_lowercase().contains("delete");
+                left_deleted
+                    .cmp(&right_deleted)
+                    .then_with(|| left.version.cmp(&right.version))
+            });
             let Some(first) = difficulties.first() else {
                 continue;
             };
@@ -107,16 +116,7 @@ impl Library {
 }
 
 pub fn user_maps_dir() -> Option<PathBuf> {
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("OZtapM").join("maps"));
-    }
-    if let Some(appdata) = env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("OZtapM").join("maps"));
-    }
-    env::current_exe()
-        .ok()?
-        .parent()
-        .map(|parent| parent.join("oztapm-maps"))
+    crate::storage::maps_dir()
 }
 
 fn collect_osu_files(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -198,6 +198,7 @@ fn import_osz(path: &Path, root: &Path) -> Result<PathBuf> {
             io::copy(&mut entry, &mut destination)?;
         }
 
+        shorten_long_osu_names(&target)?;
         let mut maps = Vec::new();
         collect_osu_files(&target, &mut maps);
         if maps.is_empty() {
@@ -226,7 +227,12 @@ fn import_osu(path: &Path, root: &Path) -> Result<PathBuf> {
         let file_name = path
             .file_name()
             .ok_or_else(|| anyhow!("dropped .osu has no file name"))?;
-        fs::copy(path, target.join(file_name))
+        let target_name = if file_name.to_string_lossy().chars().count() > 80 {
+            std::ffi::OsStr::new("map.osu")
+        } else {
+            file_name
+        };
+        fs::copy(path, target.join(target_name))
             .with_context(|| format!("copy dropped .osu {}", path.display()))?;
 
         let text = fs::read_to_string(path)
@@ -243,6 +249,41 @@ fn import_osu(path: &Path, root: &Path) -> Result<PathBuf> {
         return Err(error);
     }
     Ok(target)
+}
+
+/// Long `.osu` filenames (often the full `Artist - Title [Difficulty].osu`
+/// form) can exceed Windows' path limit once the pack is extracted into the
+/// data folder. Difficulty names come from the file contents, not the filename,
+/// so shorten only the filename.
+fn shorten_long_osu_names(root: &Path) -> Result<()> {
+    let mut maps = Vec::new();
+    collect_osu_files(root, &mut maps);
+    for (index, path) in maps.into_iter().enumerate() {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.chars().count() <= 80 {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        for suffix in 1..=999 {
+            let candidate_name = if suffix == 1 {
+                format!("map-{:02}.osu", index + 1)
+            } else {
+                format!("map-{:02}-{suffix}.osu", index + 1)
+            };
+            let candidate = parent.join(candidate_name);
+            if candidate.exists() {
+                continue;
+            }
+            fs::rename(&path, &candidate)
+                .with_context(|| format!("shorten imported map filename {}", path.display()))?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn unique_directory(root: &Path, name: &str) -> Result<PathBuf> {
@@ -436,9 +477,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_the_four_bundled_map_packs() {
+    fn loads_the_bundled_map_packs() {
         let library = Library::load_bundled();
-        assert_eq!(library.packs.len(), 4, "{:?}", library.packs);
+        assert_eq!(library.packs.len(), 5, "{:?}", library.packs);
+        let stage3 = library
+            .packs
+            .iter()
+            .find(|pack| pack.title.contains("Stage 3"))
+            .expect("Stage 3 pack");
+        assert_eq!(stage3.difficulties.len(), 17);
+        assert!(!stage3
+            .difficulties
+            .first()
+            .unwrap()
+            .version
+            .to_ascii_lowercase()
+            .contains("delete"));
         assert!(library
             .packs
             .iter()
@@ -453,6 +507,7 @@ mod tests {
             .packs
             .iter()
             .flat_map(|pack| pack.difficulties.iter())
+            .filter(|difficulty| !difficulty.version.to_ascii_lowercase().contains("delete"))
             .all(|difficulty| difficulty.background_path.is_some()));
     }
 
@@ -504,7 +559,11 @@ mod tests {
             let mut archive = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
-            archive.start_file("song.osu", options).unwrap();
+            let long_name = format!(
+                "{} - Imported Test [Very Long Difficulty Name].osu",
+                "A".repeat(60)
+            );
+            archive.start_file(long_name, options).unwrap();
             archive.write_all(MINIMAL_OSU.as_bytes()).unwrap();
             archive.start_file("audio.mp3", options).unwrap();
             archive.write_all(b"audio").unwrap();
@@ -512,7 +571,7 @@ mod tests {
         }
 
         let folder = import_map_file_into(&archive_path, &maps).unwrap();
-        assert!(folder.join("song.osu").is_file());
+        assert!(folder.join("map-01.osu").is_file());
         assert!(folder.join("audio.mp3").is_file());
 
         let mut library = Library::default();
