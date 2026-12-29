@@ -345,7 +345,8 @@ fn build_skin_results_scene(
     };
 
     // Stable background and artwork.
-    ui.fill([17.0 / 255.0, 17.0 / 255.0, 24.0 / 255.0, 1.0]);
+    // Keep the selected beatmap background visible behind the skin panel.
+    ui.fill([0.0, 0.0, 0.0, 0.30]);
     ui.image(&assets.panel, 0.0, 102.4, 1.0, [1.0, 1.0, 1.0, 1.0]);
 
     // Health graph background and a simple final-health trace.
@@ -473,7 +474,8 @@ fn build_fallback_results_scene(results: &ResultsData, width: f32, height: f32) 
     let text = [0.93, 0.95, 1.0, 1.0];
     let label = [0.55, 0.62, 0.74, 1.0];
 
-    ui.fill([0.008, 0.012, 0.020, 1.0]);
+    // Fallback results are drawn over the map background.
+    ui.fill([0.008, 0.012, 0.020, 0.72]);
     ui.rect(88.0, 28.0, 1104.0, 664.0, [0.12, 0.16, 0.22, 1.0]);
     ui.rect(92.0, 32.0, 1096.0, 656.0, [0.030, 0.045, 0.070, 1.0]);
     ui.rect(92.0, 32.0, 1096.0, 6.0, accent);

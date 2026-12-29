@@ -73,6 +73,18 @@ impl AudioPlayer {
         }
     }
 
+    pub fn set_volume(&mut self, volume: f32) {
+        if let Some(player) = &self.player {
+            player.set_volume(volume.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn current_volume(&self) -> f32 {
+        self.player
+            .as_ref()
+            .map_or(0.0, |player| player.volume().clamp(0.0, 1.0))
+    }
+
     /// Keep the game clock authoritative when the rate changes mid-play.
     pub fn resync(&mut self, map_time_ms: f64) {
         if let Some(player) = &self.player {

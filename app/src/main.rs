@@ -511,9 +511,36 @@ struct LoadedGame {
     beatmap: ManiaBeatmap,
     replay: ManiaReplay,
     song_start: f64,
+    intro_delay: f64,
     label: String,
     audio_path: Option<PathBuf>,
     background_path: Option<PathBuf>,
+}
+
+fn parse_map_audio_file(map_path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(map_path).ok()?;
+    let mut section = String::new();
+    let mut audio_file = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_ascii_lowercase();
+            continue;
+        }
+        if section == "general" {
+            if let Some(value) = line.strip_prefix("AudioFilename:") {
+                audio_file = value.trim().to_owned();
+            }
+        }
+    }
+    if audio_file.is_empty() {
+        return None;
+    }
+    let candidate = map_path.parent()?.join(audio_file);
+    candidate.is_file().then_some(candidate)
 }
 
 fn load_game(config: &Config) -> Result<LoadedGame> {
@@ -573,6 +600,9 @@ fn load_game_source(map: Option<&Path>, map_entry: Option<&str>) -> Result<Loade
         .map(|object| object.start_time())
         .unwrap_or(0.0);
     let song_start = (first_start - 2000.0).max(0.0);
+    // Every song gets at least four seconds between pressing play and the
+    // first note/audio. Maps with no intro would otherwise start immediately.
+    let intro_delay = (4000.0 - (first_start - song_start)).max(0.0);
     let label = if mania.metadata.title == "Unknown" && mania.metadata.artist == "Unknown" {
         source
     } else {
@@ -611,6 +641,7 @@ fn load_game_source(map: Option<&Path>, map_entry: Option<&str>) -> Result<Loade
         beatmap: mania,
         replay,
         song_start,
+        intro_delay,
         label,
         audio_path,
         background_path,
@@ -1235,9 +1266,21 @@ struct App {
     auto_pressed: Vec<i32>,
     manual_pressed: Vec<bool>,
     song_start: f64,
+    intro_delay: f64,
+    intro_started_at: Option<Instant>,
     label: String,
     background_path: Option<PathBuf>,
+    map_audio_path: Option<PathBuf>,
     audio: Option<AudioPlayer>,
+    preview_audio: Option<AudioPlayer>,
+    preview_pack: Option<usize>,
+    preview_difficulty: Option<usize>,
+    preview_volume: f32,
+    preview_fade_out_started: Option<Instant>,
+    preview_fade_in_started: Option<Instant>,
+    music_duck: f32,
+    screen_transition: Option<(Instant, u64)>,
+    transition_serial: u64,
     library: Library,
     screen: Screen,
     selected_pack: usize,
@@ -1350,9 +1393,21 @@ impl App {
             auto_pressed: Vec::new(),
             manual_pressed: vec![false; column_count],
             song_start: game.song_start,
+            intro_delay: game.intro_delay,
+            intro_started_at: None,
             label: game.label,
             background_path: game.background_path,
+            map_audio_path: game.audio_path,
             audio,
+            preview_audio: None,
+            preview_pack: None,
+            preview_difficulty: None,
+            preview_volume: 0.0,
+            preview_fade_out_started: None,
+            preview_fade_in_started: None,
+            music_duck: 0.0,
+            screen_transition: None,
+            transition_serial: 0,
             library,
             screen,
             selected_pack: 0,
@@ -1394,6 +1449,171 @@ impl App {
         self.song_start
             + self.clock_map_offset
             + clock_start.elapsed().as_secs_f64() * 1000.0 * self.mods.rate
+    }
+
+    fn transition_blackout(&self) -> Option<f32> {
+        let (started, _) = self.screen_transition?;
+        let elapsed = started.elapsed().as_secs_f32();
+        (elapsed < 0.30).then(|| (1.0 - elapsed / 0.30).clamp(0.0, 1.0))
+    }
+
+    fn start_transition(&mut self) {
+        self.transition_serial = self.transition_serial.wrapping_add(1);
+        self.screen_transition = Some((Instant::now(), self.transition_serial));
+    }
+
+    fn begin_song_preview(&mut self) {
+        let Some(pack) = self.library.packs.get(self.selected_pack) else {
+            return;
+        };
+        let Some(difficulty) = pack.difficulties.get(self.selected_difficulty) else {
+            return;
+        };
+        if self.preview_pack == Some(self.selected_pack)
+            && self.preview_difficulty == Some(self.selected_difficulty)
+            && self.preview_audio.is_some()
+        {
+            return;
+        }
+        self.preview_pack = Some(self.selected_pack);
+        self.preview_difficulty = Some(self.selected_difficulty);
+        self.preview_audio = None;
+        self.preview_volume = 0.0;
+        self.preview_fade_out_started = None;
+        self.preview_fade_in_started = Some(Instant::now());
+
+        let audio_file = parse_map_audio_file(&difficulty.osu_path);
+        let Some(audio_path) = audio_file else {
+            return;
+        };
+        match AudioPlayer::new(audio_path) {
+            Ok(mut player) => {
+                player.set_volume(0.0);
+                let preview_start = (difficulty.length_ms as f64 * 0.30).min(30_000.0);
+                if let Err(error) = player.start(preview_start, 1.0) {
+                    eprintln!("song preview failed: {error:#}");
+                } else {
+                    self.preview_audio = Some(player);
+                }
+            }
+            Err(error) => eprintln!("song preview unavailable: {error:#}"),
+        }
+    }
+
+    fn stop_song_preview(&mut self) {
+        self.preview_audio = None;
+        self.preview_pack = None;
+        self.preview_difficulty = None;
+        self.preview_volume = 0.0;
+        self.preview_fade_out_started = None;
+        self.preview_fade_in_started = None;
+    }
+
+    fn update_song_preview(&mut self) {
+        if self.screen == Screen::SongSelect
+            && self.preview_fade_out_started.is_some()
+            && self.preview_audio.is_none()
+            && (self.preview_pack.is_none() || self.preview_difficulty.is_none())
+        {
+            self.preview_fade_out_started = None;
+            self.begin_song_preview();
+            return;
+        }
+        if self.screen == Screen::SongSelect
+            && (self.preview_pack != Some(self.selected_pack)
+                || self.preview_difficulty != Some(self.selected_difficulty))
+            && self.preview_audio.is_some()
+        {
+            if self.preview_fade_out_started.is_none() {
+                self.preview_fade_out_started = Some(Instant::now());
+            }
+            self.preview_pack = None;
+            self.preview_difficulty = None;
+        }
+        let should_play =
+            self.screen == Screen::SongSelect && !self.failed && self.results.is_none();
+        if !should_play {
+            if self.preview_audio.is_some() && self.preview_fade_out_started.is_none() {
+                self.preview_fade_out_started = Some(Instant::now());
+            }
+            if let Some(audio) = &mut self.preview_audio {
+                audio.set_volume(0.0);
+            }
+            if self.screen != Screen::SongSelect {
+                self.stop_song_preview();
+            }
+            return;
+        }
+        let Some(audio) = &mut self.preview_audio else {
+            return;
+        };
+        if let Some(fade_started) = self.preview_fade_out_started {
+            let elapsed = fade_started.elapsed().as_secs_f32();
+            let fade = (0.22 - elapsed).max(0.0) / 0.22;
+            audio.set_volume(self.preview_volume * fade);
+            if elapsed >= 0.22 {
+                self.preview_audio = None;
+                self.preview_fade_out_started = None;
+                self.preview_volume = 0.0;
+                if self.screen == Screen::SongSelect {
+                    self.begin_song_preview();
+                }
+            }
+        } else if let Some(fade_started) = self.preview_fade_in_started {
+            let elapsed = fade_started.elapsed().as_secs_f32();
+            self.preview_volume = (elapsed / 0.28).clamp(0.0, 1.0) * 0.62;
+            audio.set_volume(self.preview_volume);
+            if elapsed >= 0.28 {
+                self.preview_fade_in_started = None;
+            }
+        }
+    }
+
+    fn update_music_duck(&mut self) {
+        let target = if self.preview_audio.is_some()
+            && self.preview_fade_out_started.is_none()
+        {
+            0.35
+        } else {
+            1.0
+        };
+        let delta = target - self.music_duck;
+        self.music_duck += delta.clamp(-0.04, 0.04);
+        if let Some(audio) = &mut self.audio {
+            audio.set_volume(self.music_duck);
+        }
+    }
+
+    fn intro_remaining(&self) -> Option<f64> {
+        let started = self.intro_started_at?;
+        if self.clock_start.is_some() {
+            return None;
+        }
+        Some((self.intro_delay - started.elapsed().as_secs_f64() * 1000.0).max(0.0))
+    }
+
+    fn update_intro(&mut self) {
+        if self.screen != Screen::Gameplay
+            || self.paused_time.is_some()
+            || self.failed
+            || self.results.is_some()
+        {
+            return;
+        }
+        let Some(started) = self.intro_started_at else {
+            return;
+        };
+        if started.elapsed().as_secs_f64() * 1000.0 < self.intro_delay {
+            return;
+        }
+
+        self.intro_started_at = None;
+        self.clock_start = Some(Instant::now());
+        if let Some(audio) = &mut self.audio {
+            if let Err(error) = audio.start(self.song_start, self.mods.rate) {
+                eprintln!("audio start failed: {error:#}");
+            }
+        }
     }
 
     fn clamp_selection(&mut self) {
@@ -1497,8 +1717,10 @@ impl App {
         self.replay = game.replay;
         self.play_state = ManiaPlayState::new(game.beatmap);
         self.song_start = game.song_start;
+        self.intro_delay = game.intro_delay;
         self.label = game.label;
         self.background_path = game.background_path;
+        self.map_audio_path = game.audio_path;
         self.audio = audio;
         self.skin = skin;
         self.skin_folder = folder;
@@ -1647,15 +1869,26 @@ impl App {
 
     fn go_to_main_menu(&mut self) {
         self.screen = Screen::MainMenu;
+        self.start_transition();
         self.paused_time = None;
         self.results = None;
         self.failed = false;
         self.clock_start = None;
+        self.intro_started_at = None;
         self.clock_map_offset = 0.0;
         self.capturing_key = None;
         self.keybind_notice = None;
+        self.stop_song_preview();
         if let Some(audio) = &mut self.audio {
             audio.stop();
+        }
+        self.music_duck = 0.0;
+        if let Some(path) = self.map_audio_path.clone() {
+            if let Ok(mut player) = AudioPlayer::new(path) {
+                let _ = player.start(0.0, 1.0);
+                player.set_volume(0.0);
+                self.audio = Some(player);
+            }
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_results_atlas();
@@ -1668,6 +1901,7 @@ impl App {
             || self.results.is_some()
             || self.failed
             || self.paused_time.is_some()
+            || self.intro_started_at.is_some()
         {
             return;
         }
@@ -1691,17 +1925,38 @@ impl App {
     }
 
     fn handle_ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+        if matches!(
+            action,
+            UiAction::PauseResume
+                | UiAction::PauseRetry
+                | UiAction::PauseMainMenu
+                | UiAction::ResultsRetry
+                | UiAction::ResultsBack
+                | UiAction::FailRetry
+                | UiAction::FailBack
+        ) {
+            eprintln!(
+                "overlay action: {:?} (paused={}, failed={}, results={})",
+                action,
+                self.paused_time.is_some(),
+                self.failed,
+                self.results.is_some()
+            );
+        }
         match action {
             UiAction::PlayGame => {
                 if self.library.packs.is_empty() {
                     return;
                 }
                 self.screen = Screen::SongSelect;
+                self.start_transition();
                 self.clamp_selection();
                 self.rebuild_ui();
+                self.begin_song_preview();
             }
             UiAction::OpenSettings => {
                 self.screen = Screen::Settings;
+                self.start_transition();
                 self.capturing_key = None;
                 self.keybind_notice = None;
                 self.rebuild_ui();
@@ -1710,6 +1965,7 @@ impl App {
                 if self.screen != Screen::ModeSelect {
                     self.mode_return_screen = self.screen;
                     self.screen = Screen::ModeSelect;
+                    self.start_transition();
                     self.rebuild_ui();
                 }
             }
@@ -1731,6 +1987,7 @@ impl App {
             }
             UiAction::ModeSelectBack => {
                 self.screen = self.mode_return_screen;
+                self.start_transition();
                 self.rebuild_ui();
             }
             UiAction::BrightnessDown => self.adjust_background_brightness(-0.05),
@@ -1782,11 +2039,13 @@ impl App {
             }
             UiAction::OpenKeyBinds => {
                 self.screen = Screen::KeyBinds;
+                self.start_transition();
                 self.capturing_key = None;
                 self.keybind_notice = None;
                 self.rebuild_ui();
             }
             UiAction::SettingsBack => {
+                self.start_transition();
                 self.go_to_main_menu();
             }
             UiAction::KeyBind4(column) => {
@@ -1817,6 +2076,7 @@ impl App {
                     self.keybind_notice = None;
                 } else {
                     self.screen = Screen::Settings;
+                    self.start_transition();
                     self.keybind_notice = None;
                 }
                 self.rebuild_ui();
@@ -1824,10 +2084,13 @@ impl App {
             UiAction::SkinImportAccept => self.finish_skin_prompt(true),
             UiAction::SkinImportCancel => self.finish_skin_prompt(false),
             UiAction::SelectPack(index) => {
-                if index < self.library.packs.len() {
+                if index < self.library.packs.len()
+                    && (index != self.selected_pack || self.selected_difficulty != 0)
+                {
                     self.selected_pack = index;
                     self.selected_difficulty = 0;
                     self.rebuild_ui();
+                    self.begin_song_preview();
                 }
             }
             UiAction::SelectDifficulty(index) => {
@@ -1837,30 +2100,40 @@ impl App {
                     .get(self.selected_pack)
                     .map(|pack| pack.difficulties.len())
                     .unwrap_or(0);
-                if index < count {
+                if index < count && index != self.selected_difficulty {
                     self.selected_difficulty = index;
                     self.rebuild_ui();
+                    self.begin_song_preview();
                 }
             }
-            UiAction::StartSelected => self.start_selected_song(),
-            UiAction::BackToMenu => self.go_to_main_menu(),
+            UiAction::StartSelected => {
+                self.stop_song_preview();
+                self.start_selected_song();
+            }
+            UiAction::BackToMenu => {
+                self.start_transition();
+                self.go_to_main_menu();
+            }
             UiAction::PauseResume => self.resume_gameplay(),
             UiAction::PauseRetry => {
                 self.paused_time = None;
                 self.results = None;
+                self.start_transition();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.clear_results_atlas();
                 }
                 self.restart_playback();
             }
             UiAction::PauseMainMenu => self.go_to_main_menu(),
+            UiAction::ResultsRetry | UiAction::FailRetry => {
+                self.start_transition();
+                self.restart_playback();
+            }
+            UiAction::ResultsBack | UiAction::FailBack => self.go_to_main_menu(),
         }
     }
 
     fn click_at(&mut self, x: f32, y: f32, event_loop: &ActiveEventLoop) {
-        if self.results.is_some() {
-            return;
-        }
         if self.capturing_key.is_some() {
             self.capturing_key = None;
             self.keybind_notice = None;
@@ -1874,6 +2147,7 @@ impl App {
             .find(|hotspot| hotspot.contains(x, y))
             .map(|hotspot| hotspot.action)
         else {
+            eprintln!("click at ({x:.0}, {y:.0}) had no hotspot");
             return;
         };
         self.handle_ui_action(action, event_loop);
@@ -2143,6 +2417,21 @@ impl App {
         self.update_title();
     }
 
+    fn show_failure(&mut self, real_time: f64) {
+        self.results = None;
+        self.failed = true;
+        self.failed_time = Some(real_time);
+        self.paused_time = None;
+        self.intro_started_at = None;
+        if let Some(audio) = &mut self.audio {
+            audio.stop();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.clear_results_atlas();
+        }
+        self.update_title();
+    }
+
     fn restart_playback(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_results_atlas();
@@ -2167,12 +2456,11 @@ impl App {
         self.auto_pressed.clear();
         self.manual_pressed = vec![false; column_count];
         self.clock_map_offset = 0.0;
+        self.intro_started_at = Some(Instant::now());
+        self.clock_start = None;
         if let Some(audio) = &mut self.audio {
-            if let Err(error) = audio.start(self.song_start, self.mods.rate) {
-                eprintln!("audio start failed: {error:#}");
-            }
+            audio.stop();
         }
-        self.clock_start = Some(Instant::now());
         self.fps_frames = 0;
         self.fps_last_update = Instant::now();
         self.update_title();
@@ -2331,6 +2619,7 @@ impl App {
         }
 
         self.window = Some(window);
+        self.start_transition();
         self.renderer = Some(renderer);
         self.rebuild_ui();
         if self.screen == Screen::Gameplay {
@@ -2380,12 +2669,16 @@ impl App {
         // Frame pacing is measured from the start of this frame, so rendering
         // time is part of the frame budget rather than added on top of it.
         self.last_frame = Some(Instant::now());
+        self.update_song_preview();
+        self.update_music_duck();
+        self.update_intro();
         let real_time = self.current_time();
 
         if self.screen == Screen::Gameplay
             && self.paused_time.is_none()
             && !self.failed
             && self.results.is_none()
+            && self.intro_started_at.is_none()
         {
             self.advance_playback(real_time);
 
@@ -2434,17 +2727,16 @@ impl App {
                 self.health_last_update = Instant::now();
 
                 if self.health.has_failed {
-                    self.failed = true;
-                    self.failed_time = Some(real_time);
                     println!(
                         "failed at {:.0} ms (health {:.4})",
                         real_time, self.health.health
                     );
-                    self.show_results(true);
+                    self.show_failure(real_time);
                 }
             }
 
             if self.results.is_none()
+                && !self.failed
                 && !self.play_state.objects().is_empty()
                 && self.play_state.all_objects_judged()
             {
@@ -2464,18 +2756,63 @@ impl App {
             Some(renderer) => renderer.size(),
             None => return,
         };
-        let results_scene = self
-            .results
-            .as_ref()
-            .map(|results| results::build_results_scene(results, width as f32, height as f32));
+        let results_scene = self.results.as_ref().filter(|results| !results.failed).map(|results| {
+            results::build_results_scene(results, width as f32, height as f32)
+        });
+        let results_background = self.ui_assets.as_ref().map(|assets| {
+            ui::build_gameplay_background(
+                assets,
+                self.settings.background_brightness,
+                width as f32,
+                height as f32,
+            )
+        });
         let mut hotspots = Vec::new();
+        let intro_remaining_before_render = self.intro_remaining();
+        let fade_blackout = self.transition_blackout();
 
         let Some(renderer) = &mut self.renderer else {
             return;
         };
 
-        let render_result = if let Some(scene) = &results_scene {
-            renderer.render_scene(scene)
+        let mut render_result = if self.results.is_some() {
+            // Failure is handled by the separate failed screen; a successful
+            // result keeps the beatmap background behind the results panel.
+            match &results_scene {
+                Some(scene) => {
+                    hotspots = vec![
+                        ui::Hotspot {
+                            action: UiAction::ResultsRetry,
+                            x: 1148.0,
+                            y: 478.0,
+                            width: 122.0,
+                            height: 46.0,
+                        },
+                        ui::Hotspot {
+                            action: UiAction::ResultsBack,
+                            x: 8.0,
+                            y: 694.0,
+                            width: 176.0,
+                            height: 60.0,
+                        },
+                    ];
+                    renderer.render_layered(results_background.as_ref(), Some(scene), None)
+                }
+                None => renderer.render_layered(None, None, None),
+            }
+        } else if self.failed {
+            if let Some(assets) = &self.ui_assets {
+                let frame = ui::build_fail_screen(
+                    assets,
+                    &self.label,
+                    width as f32,
+                    height as f32,
+                );
+                hotspots = frame.hotspots.clone();
+                renderer.render_layered(Some(&frame.scene), None, None)
+            } else {
+                renderer.render_layered(None, None, None)
+            }
         } else if self.screen != Screen::Gameplay {
             if let Some(assets) = &self.ui_assets {
                 let frame = match self.screen {
@@ -2532,6 +2869,24 @@ impl App {
             } else {
                 renderer.render_layered(None, None, None)
             }
+        } else if self.intro_started_at.is_some() {
+            let remaining = intro_remaining_before_render.unwrap_or(0.0);
+            let background_scene = self.ui_assets.as_ref().map(|assets| {
+                ui::build_gameplay_background(
+                    assets,
+                    self.settings.background_brightness,
+                    width as f32,
+                    height as f32,
+                )
+            });
+            let intro_frame = self.ui_assets.as_ref().map(|assets| {
+                ui::build_intro_overlay(assets, remaining, width as f32, height as f32)
+            });
+            renderer.render_layered(
+                background_scene.as_ref(),
+                None,
+                intro_frame.as_ref().map(|frame| &frame.scene),
+            )
         } else {
             let input = SceneInput {
                 beatmap: self.play_state.beatmap(),
@@ -2574,8 +2929,20 @@ impl App {
                 hotspots = frame.hotspots.clone();
             }
             let foreground = pause_frame.as_ref().map(|frame| &frame.scene);
-            renderer.render_layered(background_scene.as_ref(), Some(&gameplay_scene), foreground)
+            renderer.render_layered(
+                background_scene.as_ref(),
+                (!self.paused_time.is_some()).then_some(&gameplay_scene),
+                foreground,
+            )
         };
+        if render_result.is_ok() {
+            if let Some(alpha) = fade_blackout {
+                if let Some(assets) = &self.ui_assets {
+                    let fade = ui::build_fade_scene(assets, alpha, width as f32, height as f32);
+                    render_result = renderer.render_layered(None, Some(&fade), None);
+                }
+            }
+        }
         self.ui_hotspots = hotspots;
 
         if let Err(error) = render_result {
@@ -2669,10 +3036,17 @@ impl ApplicationHandler for App {
                         Key::Named(NamedKey::Escape) => {
                             match self.screen {
                                 Screen::MainMenu => event_loop.exit(),
-                                Screen::SongSelect => self.go_to_main_menu(),
-                                Screen::Settings => self.go_to_main_menu(),
+                                Screen::SongSelect => {
+                                    self.start_transition();
+                                    self.go_to_main_menu();
+                                }
+                                Screen::Settings => {
+                                    self.start_transition();
+                                    self.go_to_main_menu();
+                                }
                                 Screen::KeyBinds => {
                                     self.screen = Screen::Settings;
+                                    self.start_transition();
                                     self.capturing_key = None;
                                     self.keybind_notice = None;
                                     self.rebuild_ui();
@@ -2680,10 +3054,11 @@ impl ApplicationHandler for App {
                                 Screen::SkinPrompt => self.finish_skin_prompt(false),
                                 Screen::ModeSelect => {
                                     self.screen = self.mode_return_screen;
+                                    self.start_transition();
                                     self.rebuild_ui();
                                 }
                                 Screen::Gameplay => {
-                                    if self.results.is_some() {
+                                    if self.results.is_some() || self.failed {
                                         self.go_to_main_menu();
                                     } else if self.paused_time.is_some() {
                                         self.resume_gameplay();
@@ -2719,6 +3094,9 @@ impl ApplicationHandler for App {
                                     self.handle_ui_action(UiAction::StartSelected, event_loop)
                                 }
                                 Screen::SkinPrompt => self.finish_skin_prompt(true),
+                                Screen::Gameplay if self.results.is_some() || self.failed => {
+                                    self.handle_ui_action(UiAction::ResultsRetry, event_loop)
+                                }
                                 Screen::Gameplay if self.paused_time.is_some() => {
                                     self.resume_gameplay()
                                 }
@@ -2971,6 +3349,22 @@ mod tests {
     }
 
     #[test]
+    fn every_map_gets_at_least_a_four_second_intro() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/maps/05_4k_ln_dan_v2_stage3/stage3-02.osu");
+        let game = load_game_source(Some(&path), None).unwrap();
+        let intro = game.intro_delay;
+        let notes = game
+            .beatmap
+            .hit_objects
+            .first()
+            .map(|object| object.start_time())
+            .unwrap()
+            - game.song_start;
+        assert!(intro + notes >= 3999.0, "intro {intro} + notes {notes}");
+    }
+
+    #[test]
     fn settings_key_binds_feed_manual_columns() {
         let mut settings = Settings::default();
         assert_eq!(settings.manual_keys(4).unwrap()[0], KeyCode::KeyD);
@@ -2982,5 +3376,26 @@ mod tests {
         assert_eq!(Settings::default().menu_fps_cap, DEFAULT_MENU_FPS_CAP);
         assert!(!Settings::default().auto_play);
         assert!((Settings::default().rate - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fail_screen_buttons_are_present_and_clickable() {
+        let skin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../skins/foxy2920");
+        let assets = ui::UiAssets::build(&skin, None).unwrap();
+        let frame = ui::build_fail_screen(&assets, "test map", 1280.0, 720.0);
+        assert!(frame.hotspots.iter().any(|hotspot| hotspot.action == UiAction::FailRetry && hotspot.contains(683.0, 401.0)));
+        assert!(frame.hotspots.iter().any(|hotspot| hotspot.action == UiAction::FailBack));
+    }
+
+    #[test]
+    fn pause_overlay_buttons_cover_the_visible_rows() {
+        let skin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../skins/foxy2920");
+        let assets = ui::UiAssets::build(&skin, None).unwrap();
+        let frame = ui::build_pause(&assets, 0.55, 1280.0, 720.0);
+        assert!(frame.hotspots.iter().any(|hotspot| hotspot.action == UiAction::PauseResume && hotspot.contains(640.0, 310.0)));
+        assert!(frame.hotspots.iter().any(|hotspot| hotspot.action == UiAction::PauseRetry && hotspot.contains(640.0, 436.0)));
+        assert!(frame.hotspots.iter().any(|hotspot| hotspot.action == UiAction::PauseMainMenu && hotspot.contains(640.0, 562.0)));
     }
 }

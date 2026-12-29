@@ -57,6 +57,10 @@ pub enum UiAction {
     PauseResume,
     PauseRetry,
     PauseMainMenu,
+    ResultsRetry,
+    ResultsBack,
+    FailRetry,
+    FailBack,
     ScrollSpeedDown,
     ScrollSpeedUp,
     ResolutionPrev,
@@ -115,6 +119,8 @@ pub struct UiAssets {
     pub pause_continue: Option<TexImage>,
     pub pause_retry: Option<TexImage>,
     pub pause_back: Option<TexImage>,
+    pub fail_background: Option<TexImage>,
+    pub song_preview_image: Option<TexImage>,
     pub active_text: [f32; 4],
     pub inactive_text: [f32; 4],
     font: FontAtlas,
@@ -138,6 +144,8 @@ impl UiAssets {
     /// when `None`, the skin's `menu-background` is used for the main menu.
     pub fn build(skin_folder: &Path, background: Option<&Path>) -> Result<Self> {
         let bundled = crate::default_skin();
+        // Do not fall back to a beatmap background over the skin's own menu
+        // background; a missing map background must not replace skin art.
         let background_image = background
             .and_then(|path| load_image(path).ok())
             .or_else(|| {
@@ -172,6 +180,27 @@ impl UiAssets {
             .map(|image| fit_ui_box(image, 384, 128));
         let pause_back = load_ui_asset(skin_folder, bundled.as_deref(), &["pause-back.png"])
             .map(|image| fit_ui_box(image, 384, 128));
+        // Fail backgrounds come from the active skin; fall back to the
+        // bundled skin's fail art when a skin doesn't provide its own.
+        let fail_background = load_ui_asset(
+            skin_folder,
+            bundled.as_deref(),
+            &[
+                "fail-background.png",
+                "fail-background.jpg",
+                "fail-background.jpeg",
+            ],
+        )
+        .map(|image| fit_ui_box(image, 704, 396));
+        let song_preview_image = load_ui_asset(
+            skin_folder,
+            bundled.as_deref(),
+            &[
+                "songselect-background.png",
+                "pause-overlay.png",
+            ],
+        )
+        .map(|image| fit_ui_box(image, 256, 144));
 
         let mut atlas = AtlasBuilder::new(ATLAS_SIZE, ATLAS_SIZE);
         let background_image_region = atlas
@@ -192,6 +221,12 @@ impl UiAssets {
         let pause_back_region = pause_back
             .as_ref()
             .and_then(|image| atlas.place(image, 960, BACKGROUND_MAX_HEIGHT + 256));
+        let fail_background_region = fail_background
+            .as_ref()
+            .and_then(|image| atlas.place(image, 1344, BACKGROUND_MAX_HEIGHT));
+        let song_preview_image_region = song_preview_image
+            .as_ref()
+            .and_then(|image| atlas.place(image, 1344, BACKGROUND_MAX_HEIGHT + 320));
 
         let white_image = RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
         let white_region = atlas
@@ -213,6 +248,8 @@ impl UiAssets {
             pause_continue: pause_continue_region,
             pause_retry: pause_retry_region,
             pause_back: pause_back_region,
+            fail_background: fail_background_region,
+            song_preview_image: song_preview_image_region,
             active_text,
             inactive_text,
             font,
@@ -600,22 +637,22 @@ pub fn build_song_select(
             let Some(difficulty) = pack.difficulties.get(index) else {
                 continue;
             };
-            let y = 182.0 + visible_index as f32 * 40.0;
+            let y = 178.0 + visible_index as f32 * 36.0;
             let selected = index == selected_difficulty;
             let tint = if selected {
                 [0.58, 0.78, 1.0, 1.0]
             } else {
                 [0.72, 0.72, 0.76, 0.85]
             };
-            draw_panel_background(&mut ui, assets, 976.0, y, 352.0, 34.0, tint, selected);
+            draw_panel_background(&mut ui, assets, 976.0, y, 352.0, 31.0, tint, selected);
             let version = truncate_text(&difficulty.version, 30);
             draw_text(
                 &mut ui,
                 assets,
                 &version,
                 988.0,
-                y + 7.0,
-                fit_text_size(assets, &version, 232.0, 21.0).min(17.0),
+                y + 5.0,
+                fit_text_size(assets, &version, 232.0, 20.0).min(16.0),
                 if selected {
                     assets.active_text
                 } else {
@@ -628,8 +665,8 @@ pub fn build_song_select(
                 assets,
                 &od_label,
                 1232.0,
-                y + 8.0,
-                15.0,
+                y + 6.0,
+                14.0,
                 if selected {
                     assets.active_text
                 } else {
@@ -639,19 +676,22 @@ pub fn build_song_select(
             hotspots.push(hotspot(
                 &ui,
                 UiAction::SelectDifficulty(index),
-                (976.0, y, 352.0, 34.0),
+                (976.0, y, 352.0, 31.0),
             ));
         }
 
         if let Some(difficulty) = pack.difficulties.get(selected_difficulty) {
-            ui.rect(974.0, 386.0, 356.0, 174.0, [0.0, 0.0, 0.0, 0.55]);
+            if let Some(preview) = &assets.song_preview_image {
+                ui.image_rect(preview, 982.0, 364.0, 330.0, 104.0, [1.0, 1.0, 1.0, 0.62]);
+            }
+            ui.rect(974.0, 476.0, 356.0, 94.0, [0.0, 0.0, 0.0, 0.78]);
             draw_text(
                 &mut ui,
                 assets,
                 "MAP DETAILS",
                 986.0,
-                392.0,
-                16.0,
+                480.0,
+                13.0,
                 assets.active_text,
             );
             let bpm = difficulty
@@ -662,25 +702,25 @@ pub fn build_song_select(
                 &mut ui,
                 assets,
                 &format!(
-                    "OD {:.1}   BPM {}   {}K",
+                    "OD {:.1}  BPM {}  {}K",
                     difficulty.overall_difficulty, bpm, difficulty.keys
                 ),
                 986.0,
-                418.0,
-                19.0,
+                498.0,
+                17.0,
                 [1.0; 4],
             );
             draw_text(
                 &mut ui,
                 assets,
                 &format!(
-                    "LENGTH {}   OBJECTS {}",
+                    "LEN {}  OBJ {}",
                     format_length(difficulty.length_ms),
                     format_count(difficulty.object_count)
                 ),
                 986.0,
-                446.0,
-                19.0,
+                520.0,
+                17.0,
                 [1.0; 4],
             );
             let creator = clean_text(&difficulty.creator, 32);
@@ -695,19 +735,28 @@ pub fn build_song_select(
                 assets,
                 &creator_label,
                 986.0,
-                474.0,
-                fit_text_size(assets, &creator_label, 330.0, 20.0).min(17.0),
+                539.0,
+                fit_text_size(assets, &creator_label, 330.0, 17.0).min(14.0),
                 [0.80, 0.84, 0.92, 1.0],
             );
-            let version = truncate_text(&difficulty.version, 44);
+            let version = truncate_text(&difficulty.version, 42);
             draw_text(
                 &mut ui,
                 assets,
                 &version,
                 986.0,
-                502.0,
-                fit_text_size(assets, &version, 330.0, 20.0).min(17.0),
+                556.0,
+                fit_text_size(assets, &version, 330.0, 17.0).min(14.0),
                 [0.72, 0.76, 0.84, 1.0],
+            );
+            draw_text(
+                &mut ui,
+                assets,
+                "CLICK A SONG TO PREVIEW",
+                978.0,
+                690.0,
+                13.0,
+                [0.74, 0.78, 0.86, 1.0],
             );
         }
     }
@@ -1287,69 +1336,66 @@ pub fn build_pause(
         BASE_HEIGHT,
         Some(assets.white.uv),
     );
-    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.75]);
     if let Some(overlay) = &assets.pause_overlay {
-        let height = 960.0 * overlay.height / overlay.width.max(1.0);
-        let y = 24.0 + (600.0 - height).max(0.0) * 0.5;
-        ui.image_rect(overlay, 203.0, y, 960.0, height, [1.0; 4]);
+        // Preserve the overlay's aspect ratio while covering the reference
+        // screen (the source art can be 16:9 or wider than 16:9).
+        let aspect = overlay.width.max(1.0) / overlay.height.max(1.0);
+        let box_aspect = BASE_WIDTH / BASE_HEIGHT;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut width = BASE_WIDTH;
+        let mut height = BASE_HEIGHT;
+        if aspect > box_aspect {
+            height = BASE_WIDTH / aspect;
+            y = (BASE_HEIGHT - height) * 0.5;
+        } else if aspect < box_aspect {
+            width = BASE_HEIGHT * aspect;
+            x = (BASE_WIDTH - width) * 0.5;
+        }
+        ui.image_rect(overlay, x, y, width, height, [1.0; 4]);
     }
-    ui.rect(300.0, 190.0, 766.0, 440.0, [0.0, 0.0, 0.0, 0.90]);
-    draw_text_centered(
-        &mut ui,
-        assets,
-        "GAME PAUSED",
-        683.0,
-        200.0,
-        38.0,
-        assets.active_text,
-    );
-    draw_text_centered(
-        &mut ui,
-        assets,
-        "ESC TO RESUME",
-        683.0,
-        250.0,
-        18.0,
-        [0.78, 0.80, 0.86, 1.0],
-    );
 
     let mut hotspots = Vec::new();
     let rows = [
         (
             UiAction::PauseResume,
-            300.0,
+            286.0,
             &assets.pause_continue,
             "RESUME",
         ),
-        (UiAction::PauseRetry, 404.0, &assets.pause_retry, "RETRY"),
+        (UiAction::PauseRetry, 412.0, &assets.pause_retry, "RETRY"),
         (
             UiAction::PauseMainMenu,
-            508.0,
+            538.0,
             &assets.pause_back,
             "MAIN MENU",
         ),
     ];
+    let button_width = 380.0;
+    let button_height = 90.0;
+    let button_x = (BASE_WIDTH - button_width) * 0.5;
     for (action, y, image, label) in rows {
-        draw_panel_background(
-            &mut ui,
-            assets,
-            314.0,
-            y,
-            738.0,
-            86.0,
-            [0.72, 0.76, 0.84, 0.86],
-            false,
-        );
         if let Some(image) = image {
-            ui.image_rect(image, 330.0, y + 2.0, 240.0, 82.0, [1.0; 4]);
+            ui.image_rect(image, button_x, y, button_width, button_height, [1.0; 4]);
+        } else {
+            draw_menu_button(
+                &mut ui,
+                assets,
+                button_x,
+                y,
+                button_width,
+                button_height,
+                label,
+                action == UiAction::PauseResume,
+            );
         }
-        draw_text(&mut ui, assets, label, 620.0, y + 22.0, 30.0, [1.0; 4]);
         hotspots.push(Hotspot {
             action,
-            x: 314.0,
-            y,
-            width: 738.0,
-            height: 86.0,
+            x: button_x - 100.0,
+            y: y - 8.0,
+            width: button_width + 200.0,
+            height: button_height + 16.0,
         });
     }
 
@@ -1403,6 +1449,145 @@ pub fn build_pause(
         scene: ui.into_scene(),
         hotspots,
     }
+}
+
+pub fn build_fail_screen(
+    assets: &UiAssets,
+    label: &str,
+    width: f32,
+    height: f32,
+) -> UiFrame {
+    let mut ui = Ui::new(
+        width,
+        height,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        Some(assets.white.uv),
+    );
+    if let Some(fail_background) = &assets.fail_background {
+        // The skin's fail art is authored for a 16:9 frame. Stretch it to
+        // cover so no black pillarbox bars appear on standard windows.
+        ui.image_rect(fail_background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
+        ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.35]);
+    } else {
+        let background = &assets.background;
+        ui.image_rect(background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.72, 0.72, 0.72, 1.0]);
+        ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    }
+
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "FAILED",
+        683.0,
+        170.0,
+        68.0,
+        [1.0, 0.30, 0.32, 1.0],
+    );
+    let label = clean_text(label, 76);
+    draw_text_centered(
+        &mut ui,
+        assets,
+        &label,
+        683.0,
+        258.0,
+        fit_text_size(assets, &label, 900.0, 22.0).min(22.0),
+        [0.88, 0.90, 0.96, 1.0],
+    );
+
+    let retry = (483.0, 360.0, 400.0, 82.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        retry.0,
+        retry.1,
+        retry.2,
+        retry.3,
+        "RETRY",
+        true,
+    );
+    let back = (483.0, 462.0, 400.0, 82.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        back.0,
+        back.1,
+        back.2,
+        back.3,
+        "BACK TO MENU",
+        false,
+    );
+
+    let hotspots = vec![
+        hotspot(&ui, UiAction::FailRetry, retry),
+        hotspot(&ui, UiAction::FailBack, back),
+    ];
+    UiFrame {
+        scene: ui.into_scene(),
+        hotspots,
+    }
+}
+
+pub fn build_intro_overlay(
+    assets: &UiAssets,
+    remaining_ms: f64,
+    width: f32,
+    height: f32,
+) -> UiFrame {
+    let mut ui = Ui::new(
+        width,
+        height,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        Some(assets.white.uv),
+    );
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.32]);
+    draw_text_centered(
+        &mut ui,
+        assets,
+        "GET READY",
+        683.0,
+        300.0,
+        30.0,
+        [0.88, 0.90, 0.96, 1.0],
+    );
+    let countdown = ((remaining_ms / 1000.0).ceil() as u32).max(1);
+    draw_text_centered(
+        &mut ui,
+        assets,
+        &countdown.to_string(),
+        683.0,
+        350.0,
+        96.0,
+        [1.0; 4],
+    );
+    UiFrame {
+        scene: ui.into_scene(),
+        hotspots: Vec::new(),
+    }
+}
+
+pub fn build_fade_scene(
+    assets: &UiAssets,
+    alpha: f32,
+    width: f32,
+    height: f32,
+) -> Scene {
+    let mut ui = Ui::new(
+        width,
+        height,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        Some(assets.white.uv),
+    );
+    ui.rect(
+        0.0,
+        0.0,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        [0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0)],
+    );
+    ui.into_scene()
 }
 
 pub fn build_gameplay_background(
