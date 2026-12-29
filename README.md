@@ -62,6 +62,7 @@ Drag-and-drop support:
 - `.osz` beatmap archives or standalone `.osu` files are imported immediately into the OZtapM data folder's `maps` directory and selected in the song picker. A standalone `.osu` also copies its referenced audio and background image.
 - `.osk` skin archives show an **Add skin?** prompt with Add and Cancel. Add extracts the skin into the data folder's `skins` directory, switches to it immediately, and saves it as the active skin. Skins lacking menu/pause art fall back to the bundled foxy2920 menu/pause assets.
 - Imported maps and the active imported skin are loaded on the next launch. Always `.osz`/`.osu`/`.osk`; the app never scans or modifies the user's osu! installation.
+- The skin loader sniffs real image contents (some stable skins ship TIFF data in `.png` files), supports `name-0` stable frame fallbacks, and accepts PNG/JPEG menu backgrounds. Oversized skin menu/pause art is scaled into the UI atlas instead of being dropped.
 
 The data folder is `%LOCALAPPDATA%\OZtapM` when writable. If Windows denies that location (sandboxed sessions, locked-down profiles, or portable setups), OZtapM falls back automatically to `oztapm-data` next to `oztapm.exe`, then the current directory, then `%TEMP%\OZtapM`; settings, imported songs, and imported skins all use the same resolved folder. The startup log prints the actual `data:` path.
 

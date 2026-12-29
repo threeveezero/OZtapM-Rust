@@ -946,8 +946,7 @@ fn parse_colour(raw: &str) -> Option<[f32; 4]> {
 }
 
 fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
-    let name = name.trim();
-
+    let name = name.trim().replace('\\', "/");
     if name.is_empty() || name.eq_ignore_ascii_case("blank") {
         return None;
     }
@@ -955,16 +954,20 @@ fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
     let name_lower = name.to_ascii_lowercase();
     let mut file_names = Vec::new();
     if name_lower.ends_with(".png") {
-        file_names.push(name.to_string());
+        file_names.push(name.clone());
         if !name_lower.contains("@2x") {
             file_names.push(format!("{}@2x.png", &name[..name.len() - 4]));
+        }
+        if !name_lower.contains("-0") {
+            file_names.push(format!("{}-0.png", &name[..name.len() - 4]));
         }
     } else {
         file_names.push(format!("{name}.png"));
         if !name_lower.contains("@2x") {
             file_names.push(format!("{name}@2x.png"));
         }
-        file_names.push(name.to_string());
+        file_names.push(name.clone());
+        file_names.push(format!("{name}-0.png"));
     }
 
     for directory in [folder.to_path_buf(), folder.join("mania")] {
@@ -979,10 +982,19 @@ fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn load_full_png(path: &Path) -> Result<AtlasImage> {
-    let image = image::open(path)
+fn open_image(path: &Path) -> Result<image::RgbaImage> {
+    let reader = image::ImageReader::open(path)
         .with_context(|| format!("open image {}", path.display()))?
-        .to_rgba8();
+        .with_guessed_format()
+        .with_context(|| format!("detect image format {}", path.display()))?;
+    Ok(reader
+        .decode()
+        .with_context(|| format!("decode image {}", path.display()))?
+        .to_rgba8())
+}
+
+fn load_full_png(path: &Path) -> Result<AtlasImage> {
+    let image = open_image(path)?;
     let (width, height) = image.dimensions();
     let high_resolution = path
         .file_stem()
@@ -1029,9 +1041,7 @@ fn load_full_png(path: &Path) -> Result<AtlasImage> {
 /// horizontal soft edges and top alpha fade - but downscale the redundant
 /// vertical resolution so it fits in the GPU atlas and stays cheap to sample.
 fn load_hud_png(path: &Path) -> Result<AtlasImage> {
-    let image = image::open(path)
-        .with_context(|| format!("open image {}", path.display()))?
-        .to_rgba8();
+    let image = open_image(path)?;
     let (source_width, source_height) = image.dimensions();
     let high_resolution = path
         .file_stem()
@@ -1065,9 +1075,7 @@ fn load_hud_png(path: &Path) -> Result<AtlasImage> {
 }
 
 fn load_body_texture(path: &Path) -> Result<AtlasImage> {
-    let image = image::open(path)
-        .with_context(|| format!("open image {}", path.display()))?
-        .to_rgba8();
+    let image = open_image(path)?;
     let (source_width, source_height) = image.dimensions();
     let target_height = source_height.min(1024).max(1);
 

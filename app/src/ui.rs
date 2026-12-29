@@ -138,27 +138,40 @@ impl UiAssets {
     /// when `None`, the skin's `menu-background` is used for the main menu.
     pub fn build(skin_folder: &Path, background: Option<&Path>) -> Result<Self> {
         let bundled = crate::default_skin();
-        let load_asset = |name: &str| -> Option<RgbaImage> {
-            load_image(&skin_folder.join(name))
-                .ok()
-                .or_else(|| {
-                    bundled
-                        .as_ref()
-                        .and_then(|folder| load_image(&folder.join(name)).ok())
-                })
-        };
-
         let background_image = background
             .and_then(|path| load_image(path).ok())
-            .or_else(|| load_asset("menu-background.png"))
+            .or_else(|| {
+                load_ui_asset(
+                    skin_folder,
+                    bundled.as_deref(),
+                    &[
+                        "menu-background.png",
+                        "menu-background.jpg",
+                        "menu-background.jpeg",
+                    ],
+                )
+            })
             .ok_or_else(|| anyhow::anyhow!("no menu or beatmap background image available"))?;
         let background_image = fit_background(background_image);
 
-        let menu_button = load_asset("menu-button-background.png");
-        let pause_overlay = load_asset("pause-overlay.png");
-        let pause_continue = load_asset("pause-continue.png");
-        let pause_retry = load_asset("pause-retry.png");
-        let pause_back = load_asset("pause-back.png");
+        let menu_button = load_ui_asset(
+            skin_folder,
+            bundled.as_deref(),
+            &["menu-button-background.png"],
+        )
+        .map(|image| fit_ui_box(image, 960, 200));
+        let pause_overlay = load_ui_asset(
+            skin_folder,
+            bundled.as_deref(),
+            &["pause-overlay.png", "pause-overlay@2x.png"],
+        )
+        .map(|image| fit_ui_box(image, 960, 600));
+        let pause_continue = load_ui_asset(skin_folder, bundled.as_deref(), &["pause-continue.png"])
+            .map(|image| fit_ui_box(image, 384, 128));
+        let pause_retry = load_ui_asset(skin_folder, bundled.as_deref(), &["pause-retry.png"])
+            .map(|image| fit_ui_box(image, 384, 128));
+        let pause_back = load_ui_asset(skin_folder, bundled.as_deref(), &["pause-back.png"])
+            .map(|image| fit_ui_box(image, 384, 128));
 
         let mut atlas = AtlasBuilder::new(ATLAS_SIZE, ATLAS_SIZE);
         let background_image_region = atlas
@@ -1276,7 +1289,9 @@ pub fn build_pause(
     );
     ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
     if let Some(overlay) = &assets.pause_overlay {
-        ui.image_rect(overlay, 203.0, 24.0, 960.0, 600.0, [1.0; 4]);
+        let height = 960.0 * overlay.height / overlay.width.max(1.0);
+        let y = 24.0 + (600.0 - height).max(0.0) * 0.5;
+        ui.image_rect(overlay, 203.0, y, 960.0, height, [1.0; 4]);
     }
     ui.rect(300.0, 190.0, 766.0, 440.0, [0.0, 0.0, 0.0, 0.90]);
     draw_text_centered(
@@ -1544,6 +1559,31 @@ fn load_image(path: &Path) -> Result<RgbaImage> {
     Ok(image::open(path)
         .with_context(|| format!("open UI image {}", path.display()))?
         .to_rgba8())
+}
+
+fn load_ui_asset(primary: &Path, fallback: Option<&Path>, names: &[&str]) -> Option<RgbaImage> {
+    for folder in std::iter::once(Some(primary))
+        .chain(std::iter::once(fallback))
+        .flatten()
+    {
+        for name in names {
+            if let Ok(image) = load_image(&folder.join(name)) {
+                return Some(image);
+            }
+        }
+    }
+    None
+}
+
+fn fit_ui_box(image: RgbaImage, max_width: u32, max_height: u32) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    if width <= max_width && height <= max_height {
+        return image;
+    }
+    let scale = (max_width as f32 / width as f32).min(max_height as f32 / height as f32);
+    let new_width = ((width as f32 * scale).round() as u32).max(1);
+    let new_height = ((height as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(&image, new_width, new_height, FilterType::Triangle)
 }
 
 fn fit_background(image: RgbaImage) -> RgbaImage {
