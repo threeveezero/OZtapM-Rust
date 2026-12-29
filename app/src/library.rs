@@ -16,8 +16,13 @@ use zip::ZipArchive;
 pub struct SongDifficulty {
     pub title: String,
     pub artist: String,
+    pub creator: String,
     pub version: String,
     pub keys: usize,
+    pub overall_difficulty: f64,
+    pub bpm: Option<f64>,
+    pub length_ms: u64,
+    pub object_count: usize,
     pub osu_path: PathBuf,
     pub background_path: Option<PathBuf>,
 }
@@ -418,8 +423,13 @@ fn scan_osu_metadata(path: &Path) -> Option<SongDifficulty> {
     let mut section = String::new();
     let mut title = String::new();
     let mut artist = String::new();
+    let mut creator = String::new();
     let mut version = String::new();
     let mut keys = 0usize;
+    let mut overall_difficulty = 0.0;
+    let mut bpm = None;
+    let mut length_ms = 0u64;
+    let mut object_count = 0usize;
     let mut background_file = String::new();
 
     for raw_line in text.lines() {
@@ -437,13 +447,52 @@ fn scan_osu_metadata(path: &Path) -> Option<SongDifficulty> {
                 title = value.trim().to_owned();
             } else if let Some(value) = line.strip_prefix("Artist:") {
                 artist = value.trim().to_owned();
+            } else if let Some(value) = line.strip_prefix("Creator:") {
+                creator = value.trim().to_owned();
             } else if let Some(value) = line.strip_prefix("Version:") {
                 version = value.trim().to_owned();
             }
         } else if section == "difficulty" {
             if let Some(value) = line.strip_prefix("CircleSize:") {
                 keys = value.trim().parse::<usize>().unwrap_or(0);
+            } else if let Some(value) = line.strip_prefix("OverallDifficulty:") {
+                overall_difficulty = value.trim().parse::<f64>().unwrap_or(0.0);
             }
+        } else if section == "timingpoints" && bpm.is_none() {
+            let mut fields = line.split(',');
+            let _time = fields.next();
+            if let Some(beat_length) = fields.next().and_then(|value| value.trim().parse::<f64>().ok()) {
+                if beat_length > 0.0 {
+                    bpm = Some(60_000.0 / beat_length);
+                }
+            }
+        } else if section == "hitobjects" {
+            object_count += 1;
+            let mut fields = line.split(',');
+            let _x = fields.next();
+            let _y = fields.next();
+            let start = fields
+                .next()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let kind = fields
+                .next()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let mut end = start;
+            let object_params = fields.nth(1);
+            if kind & 128 != 0 {
+                if let Some(params) = object_params {
+                    if let Some(value) = params.split(':').next() {
+                        end = value.trim().parse::<u64>().unwrap_or(start);
+                    }
+                }
+            } else if kind & 8 != 0 {
+                if let Some(value) = object_params {
+                    end = value.trim().parse::<u64>().unwrap_or(start);
+                }
+            }
+            length_ms = length_ms.max(end);
         } else if section == "events" && line.starts_with("0,0,") {
             if let Some(start) = line.find('"') {
                 if let Some(end) = line[start + 1..].find('"') {
@@ -465,8 +514,13 @@ fn scan_osu_metadata(path: &Path) -> Option<SongDifficulty> {
     Some(SongDifficulty {
         title,
         artist,
+        creator,
         version,
         keys,
+        overall_difficulty,
+        bpm,
+        length_ms,
+        object_count,
         osu_path: path.to_path_buf(),
         background_path,
     })

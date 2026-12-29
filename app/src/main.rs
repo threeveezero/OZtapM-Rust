@@ -788,6 +788,7 @@ pub(crate) struct Settings {
     pub(crate) fullscreen: bool,
     pub(crate) auto_play: bool,
     pub(crate) rate: f64,
+    pub(crate) background_brightness: f64,
     pub(crate) skin: Option<PathBuf>,
     pub(crate) keybinds_4k: [KeyCode; 4],
     pub(crate) keybinds_7k: [KeyCode; 7],
@@ -804,6 +805,7 @@ impl Default for Settings {
             fullscreen: false,
             auto_play: false,
             rate: 1.0,
+            background_brightness: 0.55,
             skin: None,
             keybinds_4k: KEYS_4K,
             keybinds_7k: KEYS_7K,
@@ -870,6 +872,11 @@ impl Settings {
                 "rate" => {
                     if let Ok(parsed) = value.parse::<f64>() {
                         settings.rate = parsed.clamp(MIN_RATE, MAX_RATE);
+                    }
+                }
+                "background_brightness" => {
+                    if let Ok(parsed) = value.parse::<f64>() {
+                        settings.background_brightness = parsed.clamp(0.0, 1.0);
                     }
                 }
                 "skin" => {
@@ -962,7 +969,7 @@ impl Settings {
             .map(|path| path.display().to_string())
             .unwrap_or_default();
         let text = format!(
-            "scroll_speed={}\nresolution={}x{}\nfps_cap={}\nmenu_fps_cap={}\npacing={}\nfullscreen={}\nauto_play={}\nrate={}\nskin={}\nkeys_4k={}\nkeys_7k={}\n",
+            "scroll_speed={}\nresolution={}x{}\nfps_cap={}\nmenu_fps_cap={}\npacing={}\nfullscreen={}\nauto_play={}\nrate={}\nbackground_brightness={}\nskin={}\nkeys_4k={}\nkeys_7k={}\n",
             self.scroll_speed,
             self.resolution.0,
             self.resolution.1,
@@ -972,6 +979,7 @@ impl Settings {
             self.fullscreen,
             self.auto_play,
             self.rate,
+            self.background_brightness,
             skin,
             keys_4k,
             keys_7k
@@ -1725,6 +1733,8 @@ impl App {
                 self.screen = self.mode_return_screen;
                 self.rebuild_ui();
             }
+            UiAction::BrightnessDown => self.adjust_background_brightness(-0.05),
+            UiAction::BrightnessUp => self.adjust_background_brightness(0.05),
             UiAction::Quit => event_loop.exit(),
             UiAction::ScrollSpeedDown => {
                 self.change_scroll_speed(-1.0);
@@ -2196,6 +2206,15 @@ impl App {
         self.update_title();
     }
 
+    fn adjust_background_brightness(&mut self, delta: f64) {
+        let brightness = (self.settings.background_brightness + delta).clamp(0.0, 1.0);
+        if (brightness - self.settings.background_brightness).abs() < 1e-9 {
+            return;
+        }
+        self.settings.background_brightness = brightness;
+        self.settings.save();
+    }
+
     fn step_play_rate(&mut self, delta: i32) {
         let index = RATE_PRESETS
             .iter()
@@ -2532,11 +2551,21 @@ impl App {
             };
             let gameplay_scene = scene::build_scene(&input);
             let background_scene = self.ui_assets.as_ref().map(|assets| {
-                ui::build_gameplay_background(assets, width as f32, height as f32)
+                ui::build_gameplay_background(
+                    assets,
+                    self.settings.background_brightness,
+                    width as f32,
+                    height as f32,
+                )
             });
             let pause_frame = if self.paused_time.is_some() {
                 self.ui_assets.as_ref().map(|assets| {
-                    ui::build_pause(assets, width as f32, height as f32)
+                    ui::build_pause(
+                        assets,
+                        self.settings.background_brightness,
+                        width as f32,
+                        height as f32,
+                    )
                 })
             } else {
                 None

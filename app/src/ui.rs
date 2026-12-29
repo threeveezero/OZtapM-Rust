@@ -82,6 +82,8 @@ pub enum UiAction {
     RateStepDown,
     RateStepUp,
     ModeSelectBack,
+    BrightnessDown,
+    BrightnessUp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -479,17 +481,17 @@ pub fn build_song_select(
         Some(assets.white.uv),
     );
     ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
-    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.45]);
 
     let mut hotspots = Vec::new();
-    ui.rect(40.0, 70.0, 570.0, 620.0, [0.0, 0.0, 0.0, 0.55]);
+    ui.rect(24.0, 76.0, 380.0, 610.0, [0.0, 0.0, 0.0, 0.55]);
     draw_text(
         &mut ui,
         assets,
         &format!("SONGS  ({}/{})", selected_pack + 1, library.packs.len().max(1)),
-        64.0,
-        78.0,
-        26.0,
+        40.0,
+        86.0,
+        24.0,
         assets.active_text,
     );
     let visible_packs = 5usize;
@@ -501,23 +503,23 @@ pub fn build_song_select(
         let Some(pack) = library.packs.get(index) else {
             continue;
         };
-        let y = 112.0 + visible_index as f32 * 116.0;
+        let y = 116.0 + visible_index as f32 * 112.0;
         let selected = index == selected_pack;
         let tint = if selected {
             [0.58, 0.78, 1.0, 1.0]
         } else {
             [0.78, 0.78, 0.82, 1.0]
         };
-        draw_panel_background(&mut ui, assets, 56.0, y, 530.0, 100.0, tint, selected);
-        let title = clean_text(&pack.title, 38);
+        draw_panel_background(&mut ui, assets, 38.0, y, 354.0, 94.0, tint, selected);
+        let title = clean_text(&pack.title, 60);
         let artist = clean_text(&pack.artist, 46);
         draw_text(
             &mut ui,
             assets,
             &title,
-            76.0,
-            y + 16.0,
-            fit_text_size(assets, &title, 480.0, 31.0).min(30.0),
+            52.0,
+            y + 11.0,
+            fit_text_size(assets, &title, 326.0, 27.0).min(24.0),
             if selected {
                 assets.active_text
             } else {
@@ -528,28 +530,28 @@ pub fn build_song_select(
             &mut ui,
             assets,
             &artist,
-            76.0,
-            y + 56.0,
-            fit_text_size(assets, &artist, 480.0, 25.0).min(22.0),
+            52.0,
+            y + 48.0,
+            fit_text_size(assets, &artist, 326.0, 22.0).min(19.0),
             [0.68, 0.70, 0.76, 1.0],
         );
         hotspots.push(hotspot(
             &ui,
             UiAction::SelectPack(index),
-            (56.0, y, 530.0, 100.0),
+            (38.0, y, 354.0, 94.0),
         ));
     }
 
-    ui.rect(640.0, 70.0, 686.0, 620.0, [0.0, 0.0, 0.0, 0.58]);
+    ui.rect(962.0, 76.0, 380.0, 610.0, [0.0, 0.0, 0.0, 0.58]);
     if let Some(pack) = library.packs.get(selected_pack) {
-        let title = clean_text(&pack.title, 43);
+        let title = clean_text(&pack.title, 60);
         draw_text(
             &mut ui,
             assets,
             &title,
-            666.0,
-            84.0,
-            fit_text_size(assets, &title, 620.0, 36.0).min(34.0),
+            978.0,
+            86.0,
+            fit_text_size(assets, &title, 348.0, 31.0).min(29.0),
             assets.active_text,
         );
         let artist = clean_text(&pack.artist, 60);
@@ -557,9 +559,9 @@ pub fn build_song_select(
             &mut ui,
             assets,
             &artist,
-            666.0,
-            126.0,
-            fit_text_size(assets, &artist, 620.0, 26.0).min(24.0),
+            978.0,
+            124.0,
+            fit_text_size(assets, &artist, 348.0, 23.0).min(21.0),
             assets.inactive_text,
         );
         draw_text(
@@ -570,9 +572,9 @@ pub fn build_song_select(
                 selected_difficulty + 1,
                 pack.difficulties.len().max(1)
             ),
-            666.0,
-            174.0,
-            20.0,
+            978.0,
+            156.0,
+            18.0,
             assets.active_text,
         );
 
@@ -585,36 +587,36 @@ pub fn build_song_select(
             let Some(difficulty) = pack.difficulties.get(index) else {
                 continue;
             };
-            let y = 218.0 + visible_index as f32 * 58.0;
+            let y = 182.0 + visible_index as f32 * 40.0;
             let selected = index == selected_difficulty;
             let tint = if selected {
                 [0.58, 0.78, 1.0, 1.0]
             } else {
                 [0.72, 0.72, 0.76, 0.85]
             };
-            draw_panel_background(&mut ui, assets, 660.0, y, 640.0, 48.0, tint, selected);
-            let version = clean_text(&difficulty.version, 55);
+            draw_panel_background(&mut ui, assets, 976.0, y, 352.0, 34.0, tint, selected);
+            let version = truncate_text(&difficulty.version, 30);
             draw_text(
                 &mut ui,
                 assets,
                 &version,
-                680.0,
-                y + 10.0,
-                fit_text_size(assets, &version, 520.0, 25.0).min(21.0),
+                988.0,
+                y + 7.0,
+                fit_text_size(assets, &version, 232.0, 21.0).min(17.0),
                 if selected {
                     assets.active_text
                 } else {
                     assets.inactive_text
                 },
             );
-            let key_label = format!("{}K", difficulty.keys);
+            let od_label = format!("OD {:.1}", difficulty.overall_difficulty);
             draw_text(
                 &mut ui,
                 assets,
-                &key_label,
-                1195.0,
-                y + 10.0,
-                20.0,
+                &od_label,
+                1232.0,
+                y + 8.0,
+                15.0,
                 if selected {
                     assets.active_text
                 } else {
@@ -624,12 +626,80 @@ pub fn build_song_select(
             hotspots.push(hotspot(
                 &ui,
                 UiAction::SelectDifficulty(index),
-                (660.0, y, 640.0, 48.0),
+                (976.0, y, 352.0, 34.0),
             ));
+        }
+
+        if let Some(difficulty) = pack.difficulties.get(selected_difficulty) {
+            ui.rect(974.0, 386.0, 356.0, 174.0, [0.0, 0.0, 0.0, 0.55]);
+            draw_text(
+                &mut ui,
+                assets,
+                "MAP DETAILS",
+                986.0,
+                392.0,
+                16.0,
+                assets.active_text,
+            );
+            let bpm = difficulty
+                .bpm
+                .map(|bpm| format!("{bpm:.0}"))
+                .unwrap_or_else(|| "--".to_owned());
+            draw_text(
+                &mut ui,
+                assets,
+                &format!(
+                    "OD {:.1}   BPM {}   {}K",
+                    difficulty.overall_difficulty, bpm, difficulty.keys
+                ),
+                986.0,
+                418.0,
+                19.0,
+                [1.0; 4],
+            );
+            draw_text(
+                &mut ui,
+                assets,
+                &format!(
+                    "LENGTH {}   OBJECTS {}",
+                    format_length(difficulty.length_ms),
+                    format_count(difficulty.object_count)
+                ),
+                986.0,
+                446.0,
+                19.0,
+                [1.0; 4],
+            );
+            let creator = clean_text(&difficulty.creator, 32);
+            let creator = if creator.is_empty() {
+                "UNKNOWN".to_owned()
+            } else {
+                creator
+            };
+            let creator_label = format!("MAPPED BY {creator}");
+            draw_text(
+                &mut ui,
+                assets,
+                &creator_label,
+                986.0,
+                474.0,
+                fit_text_size(assets, &creator_label, 330.0, 20.0).min(17.0),
+                [0.80, 0.84, 0.92, 1.0],
+            );
+            let version = truncate_text(&difficulty.version, 44);
+            draw_text(
+                &mut ui,
+                assets,
+                &version,
+                986.0,
+                502.0,
+                fit_text_size(assets, &version, 330.0, 20.0).min(17.0),
+                [0.72, 0.76, 0.84, 1.0],
+            );
         }
     }
 
-    let play = (660.0, 520.0, 286.0, 72.0);
+    let play = (982.0, 574.0, 170.0, 48.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -641,7 +711,7 @@ pub fn build_song_select(
         true,
     );
     hotspots.push(hotspot(&ui, UiAction::StartSelected, play));
-    let back = (980.0, 520.0, 286.0, 72.0);
+    let back = (1160.0, 574.0, 170.0, 48.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -653,7 +723,7 @@ pub fn build_song_select(
         false,
     );
     hotspots.push(hotspot(&ui, UiAction::BackToMenu, back));
-    let mode = (660.0, 602.0, 286.0, 56.0);
+    let mode = (982.0, 630.0, 348.0, 46.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -670,8 +740,8 @@ pub fn build_song_select(
         &mut ui,
         assets,
         "UP/DOWN SONG   LEFT/RIGHT DIFFICULTY   ENTER PLAY   ESC BACK",
-        70.0,
-        716.0,
+        412.0,
+        704.0,
         15.0,
         [0.75, 0.78, 0.84, 1.0],
     );
@@ -952,6 +1022,26 @@ pub fn build_mode_select(
     }
 }
 
+fn format_length(ms: u64) -> String {
+    if ms == 0 {
+        return "--:--".to_owned();
+    }
+    let total_seconds = ms / 1000;
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn format_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut formatted = String::new();
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    formatted
+}
+
 fn rate_label(rate: f64) -> String {
     let name = if rate < 0.999 {
         if (rate - 0.75).abs() < 0.001 {
@@ -1171,7 +1261,12 @@ pub fn build_skin_prompt(
     }
 }
 
-pub fn build_pause(assets: &UiAssets, width: f32, height: f32) -> UiFrame {
+pub fn build_pause(
+    assets: &UiAssets,
+    brightness: f64,
+    width: f32,
+    height: f32,
+) -> UiFrame {
     let mut ui = Ui::new(
         width,
         height,
@@ -1179,18 +1274,18 @@ pub fn build_pause(assets: &UiAssets, width: f32, height: f32) -> UiFrame {
         BASE_HEIGHT,
         Some(assets.white.uv),
     );
-    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.72]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
     if let Some(overlay) = &assets.pause_overlay {
-        ui.image_rect(overlay, 203.0, 34.0, 960.0, 600.0, [1.0; 4]);
+        ui.image_rect(overlay, 203.0, 24.0, 960.0, 600.0, [1.0; 4]);
     }
-    ui.rect(210.0, 188.0, 946.0, 530.0, [0.0, 0.0, 0.0, 0.88]);
+    ui.rect(300.0, 190.0, 766.0, 440.0, [0.0, 0.0, 0.0, 0.90]);
     draw_text_centered(
         &mut ui,
         assets,
         "GAME PAUSED",
         683.0,
-        220.0,
-        42.0,
+        200.0,
+        38.0,
         assets.active_text,
     );
     draw_text_centered(
@@ -1198,8 +1293,8 @@ pub fn build_pause(assets: &UiAssets, width: f32, height: f32) -> UiFrame {
         assets,
         "ESC TO RESUME",
         683.0,
-        272.0,
-        20.0,
+        250.0,
+        18.0,
         [0.78, 0.80, 0.86, 1.0],
     );
 
@@ -1207,38 +1302,100 @@ pub fn build_pause(assets: &UiAssets, width: f32, height: f32) -> UiFrame {
     let rows = [
         (
             UiAction::PauseResume,
-            326.0,
+            300.0,
             &assets.pause_continue,
             "RESUME",
         ),
-        (UiAction::PauseRetry, 456.0, &assets.pause_retry, "RETRY"),
+        (UiAction::PauseRetry, 404.0, &assets.pause_retry, "RETRY"),
         (
             UiAction::PauseMainMenu,
-            586.0,
+            508.0,
             &assets.pause_back,
             "MAIN MENU",
         ),
     ];
     for (action, y, image, label) in rows {
+        draw_panel_background(
+            &mut ui,
+            assets,
+            314.0,
+            y,
+            738.0,
+            86.0,
+            [0.72, 0.76, 0.84, 0.86],
+            false,
+        );
         if let Some(image) = image {
-            ui.image_rect(image, 390.0, y, 300.0, 100.0, [1.0; 4]);
+            ui.image_rect(image, 330.0, y + 2.0, 240.0, 82.0, [1.0; 4]);
         }
-        draw_text(&mut ui, assets, label, 720.0, y + 20.0, 32.0, [1.0; 4]);
+        draw_text(&mut ui, assets, label, 620.0, y + 22.0, 30.0, [1.0; 4]);
         hotspots.push(Hotspot {
             action,
-            x: 390.0,
+            x: 314.0,
             y,
-            width: 450.0,
-            height: 100.0,
+            width: 738.0,
+            height: 86.0,
         });
     }
+
+    // Background brightness lives in the bottom-right corner so it is
+    // available without turning the pause menu into another full-size page.
+    ui.rect(1030.0, 680.0, 310.0, 70.0, [0.0, 0.0, 0.0, 0.72]);
+    draw_text(
+        &mut ui,
+        assets,
+        "BRIGHTNESS",
+        1042.0,
+        686.0,
+        15.0,
+        [0.82, 0.86, 0.94, 1.0],
+    );
+    let minus = (1042.0, 712.0, 40.0, 32.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        minus.0,
+        minus.1,
+        minus.2,
+        minus.3,
+        "-",
+        false,
+    );
+    hotspots.push(hotspot(&ui, UiAction::BrightnessDown, minus));
+    draw_text_centered(
+        &mut ui,
+        assets,
+        &format!("{:.0}%", brightness * 100.0),
+        1180.0,
+        713.0,
+        18.0,
+        [1.0; 4],
+    );
+    let plus = (1278.0, 712.0, 40.0, 32.0);
+    draw_menu_button(
+        &mut ui,
+        assets,
+        plus.0,
+        plus.1,
+        plus.2,
+        plus.3,
+        "+",
+        false,
+    );
+    hotspots.push(hotspot(&ui, UiAction::BrightnessUp, plus));
+
     UiFrame {
         scene: ui.into_scene(),
         hotspots,
     }
 }
 
-pub fn build_gameplay_background(assets: &UiAssets, width: f32, height: f32) -> Scene {
+pub fn build_gameplay_background(
+    assets: &UiAssets,
+    brightness: f64,
+    width: f32,
+    height: f32,
+) -> Scene {
     let mut ui = Ui::new(
         width,
         height,
@@ -1246,8 +1403,15 @@ pub fn build_gameplay_background(assets: &UiAssets, width: f32, height: f32) -> 
         BASE_HEIGHT,
         Some(assets.white.uv),
     );
-    ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
-    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.42]);
+    let brightness = brightness.clamp(0.0, 1.0) as f32;
+    ui.image_rect(
+        &assets.background,
+        0.0,
+        0.0,
+        BASE_WIDTH,
+        BASE_HEIGHT,
+        [brightness, brightness, brightness, 1.0],
+    );
     ui.into_scene()
 }
 
@@ -1354,6 +1518,15 @@ fn hotspot(ui: &Ui, action: UiAction, rect: (f32, f32, f32, f32)) -> Hotspot {
         width,
         height,
     }
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    truncated.push_str("...");
+    truncated
 }
 
 fn clean_text(text: &str, max_chars: usize) -> String {
