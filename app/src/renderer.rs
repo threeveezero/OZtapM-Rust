@@ -15,6 +15,8 @@ const INITIAL_VERTEX_CAPACITY: usize = 16_384;
 const INITIAL_SKIN_VERTEX_CAPACITY: usize = 8_192;
 
 pub struct Renderer {
+    /// Black overlay strength for screen transitions.
+    pub fade: f32,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -168,6 +170,7 @@ impl Renderer {
             };
 
         Ok(Self {
+            fade: 0.0,
             surface,
             device,
             queue,
@@ -560,6 +563,19 @@ impl Renderer {
 
         if first {
             let _pass = begin_render_pass(&mut encoder, &view, clear());
+        }
+
+        // The fade is a black quad over the finished picture, in the same frame.
+        if self.fade > 0.0 {
+            let color = [0.0, 0.0, 0.0, self.fade.min(1.0)];
+            let quad = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+                .map(|position| Vertex { position, color });
+            let buffer = create_vertex_buffer::<Vertex>(&self.device, quad.len());
+            self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&quad));
+            let mut pass = begin_render_pass(&mut encoder, &view, wgpu::LoadOp::Load);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..quad.len() as u32, 0..1);
         }
 
         self.queue.submit(Some(encoder.finish()));

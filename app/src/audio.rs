@@ -41,10 +41,11 @@ impl AudioPlayer {
 
         player.pause();
         player.set_speed(rate as f32);
+        eprintln!("audio start (build 2): chart {map_time_ms:.0} ms at {rate:.2}x");
         if map_time_ms > 0.0 {
             // Seeking is best-effort: a short/odd mp3 still plays from zero
             // rather than making the whole game fail to launch.
-            let _ = player.try_seek(Duration::from_secs_f64(map_time_ms / 1000.0));
+            let _ = player.try_seek(Duration::from_secs_f64(map_time_ms / 1000.0 / rate));
         }
         player.play();
         self.player = Some(player);

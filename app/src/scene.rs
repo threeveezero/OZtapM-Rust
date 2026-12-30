@@ -89,6 +89,8 @@ pub struct SceneInput<'a> {
     pub judgement: Option<JudgementVisual>,
     pub score: i64,
     pub accuracy: f64,
+    /// Song progress from 0 to 1.
+    pub progress: f32,
 }
 
 pub struct Scene {
@@ -201,6 +203,46 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
             input.height,
         );
     }
+
+    // Hit position: the skin's stage hint, or a soft glowing line without one.
+    match input.skin.and_then(|skin| skin.stage_hint) {
+        Some(region) => {
+            let scale = (stage_right - stage_left) / region.logical_width.max(1.0);
+            let half = (region.logical_height * scale * 0.5).min(input.height * 0.04) * 0.55;
+            push_textured_rect_uv(
+                &mut textured,
+                stage_left,
+                hit_y - half,
+                stage_right,
+                hit_y + half,
+                region.uv,
+                [1.0; 4],
+                input.width,
+                input.height,
+            );
+        }
+        None => {
+            for (half, alpha) in [(9.0, 0.12), (5.0, 0.30), (1.5, 0.95)] {
+                push_rect(
+                    &mut colored,
+                    stage_left,
+                    hit_y - half,
+                    stage_right,
+                    hit_y + half,
+                    [0.65, 0.92, 1.0, alpha],
+                    input.width,
+                    input.height,
+                );
+            }
+        }
+    }
+
+    // Small song-progress bar, centred on the left edge.
+    let (top, bottom) = (input.height * 0.35, input.height * 0.65);
+    let (left, right) = (input.width * 0.008, input.width * 0.013);
+    let filled = top + (bottom - top) * input.progress;
+    push_rect(&mut colored, left, top, right, bottom, [1.0, 1.0, 1.0, 0.18], input.width, input.height);
+    push_rect(&mut colored, left, top, right, filled, [1.0, 1.0, 1.0, 0.9], input.width, input.height);
 
     let note_height = (input.height * 0.022).max(8.0);
     let mut column_colors = [[0.0f32; 4]; 8];
@@ -342,7 +384,25 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
                             let body_length = body_bottom - body_top;
                             let [u0, v0, u1, v1] = body_region.uv;
 
-                            if full_fade_height <= 0.0 || fade_end >= 0.999 {
+                            let tall = body_region.logical_height > 2048.0
+                                && body_region.logical_height >= body_region.logical_width * 8.0;
+                            if tall {
+                                // Anchored at the tail and cropped, never stretched,
+                                // so the pattern falls at the same speed as the notes.
+                                let cover = LEGACY_BODY_SCALE_BASE * playfield_scale * 2048.0
+                                    / body_region.logical_height;
+                                let split = body_top + body_length.min(cover);
+                                let v_end = v0 + (v1 - v0) * (body_length / cover).min(1.0);
+                                push_textured_rect_uv(&mut textured, column_x, body_top,
+                                    column_x + column_width, split, [u0, v0, u1, v_end],
+                                    [1.0; 4], input.width, input.height);
+                                if body_bottom > split {
+                                    push_textured_rect_uv(&mut textured, column_x, split,
+                                        column_x + column_width, body_bottom,
+                                        [u0, v1 - (v1 - v0) * 0.01, u1, v1],
+                                        [1.0; 4], input.width, input.height);
+                                }
+                            } else if full_fade_height <= 0.0 || fade_end >= 0.999 {
                                 push_textured_rect_uv(
                                     &mut textured,
                                     column_x,

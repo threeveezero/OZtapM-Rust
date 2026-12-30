@@ -602,7 +602,7 @@ fn load_game_source(map: Option<&Path>, map_entry: Option<&str>) -> Result<Loade
     let song_start = (first_start - 2000.0).max(0.0);
     // Every song gets at least four seconds between pressing play and the
     // first note/audio. Maps with no intro would otherwise start immediately.
-    let intro_delay = (4000.0 - (first_start - song_start)).max(0.0);
+    let intro_delay = 3000.0;
     let label = if mania.metadata.title == "Unknown" && mania.metadata.artist == "Unknown" {
         source
     } else {
@@ -1268,6 +1268,11 @@ struct App {
     song_start: f64,
     intro_delay: f64,
     intro_started_at: Option<Instant>,
+    pending_start: Option<Instant>,
+    paused_at: Instant,
+    resume_started: Option<Instant>,
+    mouse_down: bool,
+    menu_song: bool,
     label: String,
     background_path: Option<PathBuf>,
     map_audio_path: Option<PathBuf>,
@@ -1395,6 +1400,11 @@ impl App {
             song_start: game.song_start,
             intro_delay: game.intro_delay,
             intro_started_at: None,
+            pending_start: None,
+            paused_at: Instant::now(),
+            resume_started: None,
+            mouse_down: false,
+            menu_song: false,
             label: game.label,
             background_path: game.background_path,
             map_audio_path: game.audio_path,
@@ -1454,7 +1464,8 @@ impl App {
     fn transition_blackout(&self) -> Option<f32> {
         let (started, _) = self.screen_transition?;
         let elapsed = started.elapsed().as_secs_f32();
-        (elapsed < 0.30).then(|| (1.0 - elapsed / 0.30).clamp(0.0, 1.0))
+        // A soft ease-out dim, not a hard cut to black.
+        (elapsed < 0.30).then(|| 0.6 * (1.0 - elapsed / 0.30).clamp(0.0, 1.0).powi(2))
     }
 
     fn start_transition(&mut self) {
@@ -1510,6 +1521,12 @@ impl App {
     }
 
     fn update_song_preview(&mut self) {
+        // Menu music lives in `audio`; on song select only the preview may play.
+        if self.screen == Screen::SongSelect {
+            if let Some(audio) = &mut self.audio {
+                audio.stop();
+            }
+        }
         if self.screen == Screen::SongSelect
             && self.preview_fade_out_started.is_some()
             && self.preview_audio.is_none()
@@ -1569,7 +1586,36 @@ impl App {
         }
     }
 
+    fn start_menu_song(&mut self) {
+        let songs: Vec<&PathBuf> = self
+            .library
+            .packs
+            .iter()
+            .flat_map(|pack| pack.difficulties.first().map(|d| &d.osu_path))
+            .collect();
+        if songs.is_empty() {
+            return;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as usize / 100);
+        let Some(path) = parse_map_audio_file(songs[seed % songs.len()]) else {
+            return;
+        };
+        if let Ok(mut player) = AudioPlayer::new(path) {
+            if player.start(0.0, 1.0).is_ok() {
+                player.set_volume(0.0);
+                self.audio = Some(player);
+                self.music_duck = 0.0;
+            }
+        }
+    }
+
     fn update_music_duck(&mut self) {
+        if self.screen == Screen::MainMenu && !self.menu_song {
+            self.menu_song = true;
+            self.start_menu_song();
+        }
         let target = if self.preview_audio.is_some()
             && self.preview_fade_out_started.is_none()
         {
@@ -1577,6 +1623,7 @@ impl App {
         } else {
             1.0
         };
+        let target = if self.screen != Screen::Gameplay { 0.2 } else { target };
         let delta = target - self.music_duck;
         self.music_duck += delta.clamp(-0.04, 0.04);
         if let Some(audio) = &mut self.audio {
@@ -1826,7 +1873,7 @@ impl App {
         self.screen = return_screen;
         self.rebuild_ui();
         if should_resume && self.screen == Screen::Gameplay {
-            self.resume_gameplay();
+            self.request_resume();
         }
     }
 
@@ -1868,6 +1915,9 @@ impl App {
     }
 
     fn go_to_main_menu(&mut self) {
+        self.pending_start = None;
+        self.resume_started = None;
+        let from_menu = self.screen != Screen::Gameplay && self.screen != Screen::SongSelect;
         self.screen = Screen::MainMenu;
         self.start_transition();
         self.paused_time = None;
@@ -1878,16 +1928,25 @@ impl App {
         self.clock_map_offset = 0.0;
         self.capturing_key = None;
         self.keybind_notice = None;
+        // Keep the chosen song (or the menu song) playing; never restart it.
+        let chosen = self.preview_audio.take();
+        let keep_current = from_menu && self.audio.is_some();
         self.stop_song_preview();
-        if let Some(audio) = &mut self.audio {
-            audio.stop();
-        }
-        self.music_duck = 0.0;
-        if let Some(path) = self.map_audio_path.clone() {
-            if let Ok(mut player) = AudioPlayer::new(path) {
-                let _ = player.start(0.0, 1.0);
-                player.set_volume(0.0);
-                self.audio = Some(player);
+        self.menu_song = true;
+        if let Some(player) = chosen {
+            self.audio = Some(player);
+            self.music_duck = 0.35;
+        } else if !keep_current {
+            if let Some(audio) = &mut self.audio {
+                audio.stop();
+            }
+            self.music_duck = 0.0;
+            if let Some(path) = self.map_audio_path.clone() {
+                if let Ok(mut player) = AudioPlayer::new(path) {
+                    let _ = player.start(0.0, 1.0);
+                    player.set_volume(0.0);
+                    self.audio = Some(player);
+                }
             }
         }
         if let Some(renderer) = &mut self.renderer {
@@ -1907,8 +1966,33 @@ impl App {
         }
         let paused = self.current_time();
         self.paused_time = Some(paused);
+        self.paused_at = Instant::now();
+        self.resume_started = None;
         if let Some(audio) = &mut self.audio {
             audio.pause();
+        }
+    }
+
+    /// Start the resume countdown; asking again cancels it.
+    fn request_resume(&mut self) {
+        if self.paused_time.is_some() {
+            self.resume_started = match self.resume_started {
+                Some(_) => None,
+                None => Some(Instant::now()),
+            };
+        }
+    }
+
+    fn update_delayed_actions(&mut self) {
+        if self.pending_start.map_or(false, |t| t.elapsed().as_secs_f32() >= 0.3) {
+            self.pending_start = None;
+            self.stop_song_preview();
+            self.start_selected_song();
+        }
+        // 0.2 s for the menu to fade out, then 2.4 s of counting.
+        if self.resume_started.map_or(false, |t| t.elapsed().as_secs_f32() >= 2.6) {
+            self.resume_started = None;
+            self.resume_gameplay();
         }
     }
 
@@ -1919,8 +2003,9 @@ impl App {
         self.clock_map_offset = paused - self.song_start;
         self.clock_start = Some(Instant::now());
         if let Some(audio) = &mut self.audio {
-            audio.resume();
-            audio.resync(paused);
+            if let Err(error) = audio.start(paused, self.mods.rate) {
+                eprintln!("audio resume failed: {error:#}");
+            }
         }
     }
 
@@ -1977,6 +2062,12 @@ impl App {
                 self.set_play_mode(true);
                 self.rebuild_ui();
             }
+            UiAction::RateFineDown | UiAction::RateFineUp => {
+                let step = if action == UiAction::RateFineUp { 0.05 } else { -0.05 };
+                let rate = ((self.mods.rate + step) * 20.0).round() / 20.0;
+                self.set_exact_rate(rate.clamp(MIN_RATE, MAX_RATE));
+                self.rebuild_ui();
+            }
             UiAction::RateStepDown => {
                 self.step_play_rate(-1);
                 self.rebuild_ui();
@@ -1989,6 +2080,11 @@ impl App {
                 self.screen = self.mode_return_screen;
                 self.start_transition();
                 self.rebuild_ui();
+            }
+            UiAction::BrightnessSet(step) => {
+                let target = f32::from(step) * 0.05;
+                let change = target - self.settings.background_brightness as f32;
+                self.adjust_background_brightness(change as _);
             }
             UiAction::BrightnessDown => self.adjust_background_brightness(-0.05),
             UiAction::BrightnessUp => self.adjust_background_brightness(0.05),
@@ -2107,14 +2203,13 @@ impl App {
                 }
             }
             UiAction::StartSelected => {
-                self.stop_song_preview();
-                self.start_selected_song();
+                self.pending_start.get_or_insert_with(Instant::now);
             }
             UiAction::BackToMenu => {
                 self.start_transition();
                 self.go_to_main_menu();
             }
-            UiAction::PauseResume => self.resume_gameplay(),
+            UiAction::PauseResume => self.request_resume(),
             UiAction::PauseRetry => {
                 self.paused_time = None;
                 self.results = None;
@@ -2311,6 +2406,16 @@ impl App {
     }
 
     fn idle_screen(&self) -> bool {
+        // Animations run at the full frame rate, not the menu cap.
+        let recent = |t: Instant| t.elapsed().as_secs_f32() < 0.7;
+        if self.screen_transition.map_or(false, |(t, _)| recent(t))
+            || self.pending_start.is_some()
+            || self.resume_started.is_some()
+            || self.intro_started_at.map_or(false, recent)
+            || (self.paused_time.is_some() && recent(self.paused_at))
+        {
+            return false;
+        }
         self.screen != Screen::Gameplay
             || self.paused_time.is_some()
             || self.results.is_some()
@@ -2357,9 +2462,16 @@ impl App {
 
         self.mods.rate = new_rate;
         let current_time = self.current_time();
-        if let Some(audio) = &mut self.audio {
-            audio.set_speed(new_rate);
-            audio.resync(current_time);
+        // Only live gameplay needs restarting; pause and intro start it later.
+        if self.screen == Screen::Gameplay
+            && self.paused_time.is_none()
+            && self.intro_started_at.is_none()
+        {
+            if let Some(audio) = &mut self.audio {
+                if let Err(error) = audio.start(current_time, new_rate) {
+                    eprintln!("audio restart failed: {error:#}");
+                }
+            }
         }
         self.settings.rate = new_rate;
         self.config.mods.rate = new_rate;
@@ -2457,6 +2569,7 @@ impl App {
         self.manual_pressed = vec![false; column_count];
         self.clock_map_offset = 0.0;
         self.intro_started_at = Some(Instant::now());
+        self.resume_started = None;
         self.clock_start = None;
         if let Some(audio) = &mut self.audio {
             audio.stop();
@@ -2514,7 +2627,10 @@ impl App {
             None if delta > 0 => 0,
             None => RATE_PRESETS.len() - 1,
         };
-        let rate = RATE_PRESETS[next];
+        self.set_exact_rate(RATE_PRESETS[next]);
+    }
+
+    fn set_exact_rate(&mut self, rate: f64) {
         self.mods.rate = rate;
         self.settings.rate = rate;
         self.config.mods.rate = rate;
@@ -2585,6 +2701,7 @@ impl App {
 
         let attributes = Window::default_attributes()
             .with_title("OZtapM")
+            .with_window_icon(load_window_icon())
             .with_inner_size(PhysicalSize::new(
                 self.config.resolution.0,
                 self.config.resolution.1,
@@ -2672,6 +2789,7 @@ impl App {
         self.update_song_preview();
         self.update_music_duck();
         self.update_intro();
+        self.update_delayed_actions();
         let real_time = self.current_time();
 
         if self.screen == Screen::Gameplay
@@ -2769,32 +2887,37 @@ impl App {
         });
         let mut hotspots = Vec::new();
         let intro_remaining_before_render = self.intro_remaining();
-        let fade_blackout = self.transition_blackout();
+        let fade_blackout = match (self.pending_start, self.intro_started_at) {
+            (Some(t), _) => Some((t.elapsed().as_secs_f32() / 0.3).min(1.0)),
+            (None, Some(t)) if t.elapsed().as_secs_f32() < 0.6 => {
+                Some(1.0 - t.elapsed().as_secs_f32() / 0.6)
+            }
+            _ => self.transition_blackout(),
+        };
 
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        renderer.fade = fade_blackout.unwrap_or(0.0);
 
-        let mut render_result = if self.results.is_some() {
+        let render_result = if self.results.is_some() {
             // Failure is handled by the separate failed screen; a successful
             // result keeps the beatmap background behind the results panel.
             match &results_scene {
                 Some(scene) => {
+                    let (w, h) = renderer.size();
+                    let k = (w as f32 / 1366.0).min(h as f32 / 768.0);
+                    let (ox, oy) = ((w as f32 - 1366.0 * k) * 0.5, (h as f32 - 768.0 * k) * 0.5);
+                    let area = |action, x: f32, y: f32, width: f32, height: f32| ui::Hotspot {
+                        action,
+                        x: ox + x * k,
+                        y: oy + y * k,
+                        width: width * k,
+                        height: height * k,
+                    };
                     hotspots = vec![
-                        ui::Hotspot {
-                            action: UiAction::ResultsRetry,
-                            x: 1148.0,
-                            y: 478.0,
-                            width: 122.0,
-                            height: 46.0,
-                        },
-                        ui::Hotspot {
-                            action: UiAction::ResultsBack,
-                            x: 8.0,
-                            y: 694.0,
-                            width: 176.0,
-                            height: 60.0,
-                        },
+                        area(UiAction::ResultsRetry, 1148.0, 478.0, 122.0, 46.0),
+                        area(UiAction::ResultsBack, 8.0, 694.0, 176.0, 60.0),
                     ];
                     renderer.render_layered(results_background.as_ref(), Some(scene), None)
                 }
@@ -2869,30 +2992,26 @@ impl App {
             } else {
                 renderer.render_layered(None, None, None)
             }
-        } else if self.intro_started_at.is_some() {
-            let remaining = intro_remaining_before_render.unwrap_or(0.0);
-            let background_scene = self.ui_assets.as_ref().map(|assets| {
-                ui::build_gameplay_background(
-                    assets,
-                    self.settings.background_brightness,
-                    width as f32,
-                    height as f32,
-                )
-            });
-            let intro_frame = self.ui_assets.as_ref().map(|assets| {
-                ui::build_intro_overlay(assets, remaining, width as f32, height as f32)
-            });
-            renderer.render_layered(
-                background_scene.as_ref(),
-                None,
-                intro_frame.as_ref().map(|frame| &frame.scene),
-            )
         } else {
+            // Before the song starts the clock counts up towards song_start.
+            let scene_time = match intro_remaining_before_render {
+                Some(left) if self.intro_started_at.is_some() => {
+                    self.song_start - left * self.mods.rate
+                }
+                _ => current_time,
+            };
+            let length = self
+                .library
+                .packs
+                .get(self.selected_pack)
+                .and_then(|pack| pack.difficulties.get(self.selected_difficulty))
+                .map_or(0.0, |difficulty| difficulty.length_ms as f64);
             let input = SceneInput {
+                progress: (scene_time / length.max(1.0)).clamp(0.0, 1.0) as f32,
                 beatmap: self.play_state.beatmap(),
                 runtime_objects: self.play_state.objects(),
-                current_time,
-                scroll_speed: self.scroll_speed,
+                current_time: scene_time,
+                scroll_speed: self.scroll_speed / self.mods.rate,
                 pressed_columns: &pressed,
                 width: width as f32,
                 height: height as f32,
@@ -2913,36 +3032,46 @@ impl App {
                     height as f32,
                 )
             });
-            let pause_frame = if self.paused_time.is_some() {
-                self.ui_assets.as_ref().map(|assets| {
-                    ui::build_pause(
-                        assets,
-                        self.settings.background_brightness,
-                        width as f32,
-                        height as f32,
-                    )
-                })
-            } else {
-                None
-            };
-            if let Some(frame) = &pause_frame {
-                hotspots = frame.hotspots.clone();
+            let counting = self.resume_started.map(|t| t.elapsed().as_secs_f32());
+            // The pause menu fades in, and fades out when resuming.
+            let menu_alpha = match counting {
+                Some(t) => 1.0 - t / 0.2,
+                None => self.paused_at.elapsed().as_secs_f32() / 0.2,
             }
-            let foreground = pause_frame.as_ref().map(|frame| &frame.scene);
-            renderer.render_layered(
-                background_scene.as_ref(),
-                (!self.paused_time.is_some()).then_some(&gameplay_scene),
-                foreground,
-            )
-        };
-        if render_result.is_ok() {
-            if let Some(alpha) = fade_blackout {
+            .clamp(0.0, 1.0);
+            let mut overlay = None;
+            if self.paused_time.is_some() {
                 if let Some(assets) = &self.ui_assets {
-                    let fade = ui::build_fade_scene(assets, alpha, width as f32, height as f32);
-                    render_result = renderer.render_layered(None, Some(&fade), None);
+                    if menu_alpha > 0.0 {
+                        let mut frame = ui::build_pause(
+                            assets,
+                            self.settings.background_brightness,
+                            width as f32,
+                            height as f32,
+                        );
+                        if counting.is_none() {
+                            hotspots = frame.hotspots.clone();
+                        }
+                        for vertex in &mut frame.scene.colored {
+                            vertex.color[3] *= menu_alpha;
+                        }
+                        for vertex in &mut frame.scene.textured {
+                            vertex.color[3] *= menu_alpha;
+                        }
+                        overlay = Some(frame.scene);
+                    } else if let Some(t) = counting {
+                        let left = 3000.0 * (1.0 - f64::from(t - 0.2) / 2.4);
+                        let frame = ui::build_intro_overlay(assets, left, width as f32, height as f32);
+                        overlay = Some(frame.scene);
+                    }
                 }
             }
-        }
+            renderer.render_layered(
+                background_scene.as_ref(),
+                Some(&gameplay_scene),
+                overlay.as_ref(),
+            )
+        };
         self.ui_hotspots = hotspots;
 
         if let Err(error) = render_result {
@@ -3061,7 +3190,7 @@ impl ApplicationHandler for App {
                                     if self.results.is_some() || self.failed {
                                         self.go_to_main_menu();
                                     } else if self.paused_time.is_some() {
-                                        self.resume_gameplay();
+                                        self.request_resume();
                                     } else {
                                         self.pause_gameplay();
                                     }
@@ -3098,7 +3227,7 @@ impl ApplicationHandler for App {
                                     self.handle_ui_action(UiAction::ResultsRetry, event_loop)
                                 }
                                 Screen::Gameplay if self.paused_time.is_some() => {
-                                    self.resume_gameplay()
+                                    self.request_resume()
                                 }
                                 _ => {}
                             }
@@ -3220,12 +3349,34 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x as f32, position.y as f32);
+                if self.mouse_down {
+                    let (x, y) = self.pointer;
+                    let slider = self.ui_hotspots.iter().find(|h| {
+                        matches!(h.action, UiAction::BrightnessSet(_))
+                            && x >= h.x && x < h.x + h.width && y >= h.y && y < h.y + h.height
+                    });
+                    if let Some(action) = slider.map(|h| h.action) {
+                        if let UiAction::BrightnessSet(step) = action {
+                            let change = f32::from(step) * 0.05
+                                - self.settings.background_brightness as f32;
+                            if change.abs() > 0.01 {
+                                self.adjust_background_brightness(change as _);
+                            }
+                        }
+                    }
+                }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.mouse_down = false,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                self.mouse_down = true;
                 let (x, y) = self.pointer;
                 self.click_at(x, y, event_loop);
             }
@@ -3247,6 +3398,15 @@ impl ApplicationHandler for App {
             window.request_redraw();
         }
     }
+}
+
+/// The logo shown in the title bar and taskbar.
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
 fn main() -> Result<()> {

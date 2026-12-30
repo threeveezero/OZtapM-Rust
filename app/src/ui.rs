@@ -85,6 +85,9 @@ pub enum UiAction {
     SetAutoPlay,
     RateStepDown,
     RateStepUp,
+    RateFineDown,
+    BrightnessSet(u8),
+    RateFineUp,
     ModeSelectBack,
     BrightnessDown,
     BrightnessUp,
@@ -114,6 +117,7 @@ pub struct UiAssets {
     pub atlas: SkinAtlas,
     pub background: TexImage,
     pub white: TexImage,
+    pub logo: TexImage,
     pub menu_button: Option<TexImage>,
     pub pause_overlay: Option<TexImage>,
     pub pause_continue: Option<TexImage>,
@@ -167,7 +171,7 @@ impl UiAssets {
             bundled.as_deref(),
             &["menu-button-background.png"],
         )
-        .map(|image| fit_ui_box(image, 960, 200));
+        .map(|image| fit_ui_box(image, 960, 128)); // the font starts just below
         let pause_overlay = load_ui_asset(
             skin_folder,
             bundled.as_deref(),
@@ -191,7 +195,7 @@ impl UiAssets {
                 "fail-background.jpeg",
             ],
         )
-        .map(|image| fit_ui_box(image, 704, 396));
+        .map(|image| fit_ui_box(image, 704, 316));
         let song_preview_image = load_ui_asset(
             skin_folder,
             bundled.as_deref(),
@@ -228,6 +232,11 @@ impl UiAssets {
             .as_ref()
             .and_then(|image| atlas.place(image, 1344, BACKGROUND_MAX_HEIGHT + 320));
 
+        let logo_image = image::load_from_memory(include_bytes!("../assets/logo.png"))?.to_rgba8();
+        let logo_region = atlas
+            .place(&logo_image, 964, 1470)
+            .ok_or_else(|| anyhow::anyhow!("logo does not fit the UI atlas"))?;
+
         let white_image = RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
         let white_region = atlas
             .place(&white_image, 1924, 0)
@@ -243,6 +252,7 @@ impl UiAssets {
             },
             background: background_image_region,
             white: white_region,
+            logo: logo_region,
             menu_button: menu_button_region,
             pause_overlay: pause_overlay_region,
             pause_continue: pause_continue_region,
@@ -421,14 +431,16 @@ pub fn build_main_menu(
     ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
     ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.55]);
 
-    draw_text_centered(
-        &mut ui,
-        assets,
-        "OZtapM",
-        683.0,
-        82.0,
-        84.0,
-        [1.0, 1.0, 1.0, 1.0],
+    let logo_height = 140.0;
+    let logo_width = logo_height * assets.logo.width / assets.logo.height;
+    let logo_y = (202.0 - logo_height) * 0.5;
+    ui.image_rect(
+        &assets.logo,
+        683.0 - logo_width * 0.5,
+        logo_y,
+        logo_width,
+        logo_height,
+        [1.0; 4],
     );
     draw_text_centered(
         &mut ui,
@@ -439,7 +451,7 @@ pub fn build_main_menu(
             rate
         ),
         683.0,
-        188.0,
+        202.0,
         22.0,
         assets.active_text,
     );
@@ -988,7 +1000,7 @@ pub fn build_mode_select(
         Some(assets.white.uv),
     );
     ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
-    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.82]);
     draw_text_centered(
         &mut ui,
         assets,
@@ -1026,6 +1038,9 @@ pub fn build_mode_select(
         auto_play,
     );
     hotspots.push(hotspot(&ui, UiAction::SetAutoPlay, automatic));
+    // A solid bar marks the selected mode.
+    let selected = if auto_play { automatic } else { manual };
+    ui.rect(selected.0, selected.1 + selected.3, selected.2, 6.0, [1.0, 0.4, 0.65, 1.0]);
     draw_text_centered(
         &mut ui,
         assets,
@@ -1049,12 +1064,18 @@ pub fn build_mode_select(
     draw_text_centered(
         &mut ui,
         assets,
-        "SLOW: HT 0.75X   -   NORMAL: 1.00X   -   FAST: DT 1.50X",
+        "< > PRESETS   -   -.05 +.05 MANUAL SPEED   -   SLOW: HT 0.75X   -   NORMAL: 1.00X   -   FAST: DT 1.50X",
         683.0,
         438.0,
         17.0,
         [0.78, 0.82, 0.90, 1.0],
     );
+
+    for (label, x, action) in [("-.05", 440.0, UiAction::RateFineDown), ("+.05", 952.0, UiAction::RateFineUp)] {
+        let rect = (x, 350.0, 100.0, 64.0);
+        draw_menu_button(&mut ui, assets, rect.0, rect.1, rect.2, rect.3, label, false);
+        hotspots.push(hotspot(&ui, action, rect));
+    }
 
     let back = (483.0, 598.0, 400.0, 72.0);
     draw_menu_button(
@@ -1390,13 +1411,8 @@ pub fn build_pause(
                 action == UiAction::PauseResume,
             );
         }
-        hotspots.push(Hotspot {
-            action,
-            x: button_x - 100.0,
-            y: y - 8.0,
-            width: button_width + 200.0,
-            height: button_height + 16.0,
-        });
+        let area = (button_x - 100.0, y - 8.0, button_width + 200.0, button_height + 16.0);
+        hotspots.push(hotspot(&ui, action, area));
     }
 
     // Background brightness lives in the bottom-right corner so it is
@@ -1411,39 +1427,24 @@ pub fn build_pause(
         15.0,
         [0.82, 0.86, 0.94, 1.0],
     );
-    let minus = (1042.0, 712.0, 40.0, 32.0);
-    draw_menu_button(
-        &mut ui,
-        assets,
-        minus.0,
-        minus.1,
-        minus.2,
-        minus.3,
-        "-",
-        false,
-    );
-    hotspots.push(hotspot(&ui, UiAction::BrightnessDown, minus));
     draw_text_centered(
         &mut ui,
         assets,
         &format!("{:.0}%", brightness * 100.0),
-        1180.0,
-        713.0,
+        1247.0,
+        686.0,
         18.0,
         [1.0; 4],
     );
-    let plus = (1278.0, 712.0, 40.0, 32.0);
-    draw_menu_button(
-        &mut ui,
-        assets,
-        plus.0,
-        plus.1,
-        plus.2,
-        plus.3,
-        "+",
-        false,
-    );
-    hotspots.push(hotspot(&ui, UiAction::BrightnessUp, plus));
+    // Click or drag along the track.
+    let filled = 260.0 * brightness.clamp(0.0, 1.0) as f32;
+    ui.rect(1050.0, 726.0, 260.0, 6.0, [1.0, 1.0, 1.0, 0.25]);
+    ui.rect(1050.0, 726.0, filled, 6.0, [1.0, 0.4, 0.65, 1.0]);
+    ui.rect(1044.0 + filled, 716.0, 12.0, 26.0, [1.0; 4]);
+    for step in 0..=20u8 {
+        let area = (1050.0 + 13.0 * f32::from(step) - 6.5, 712.0, 13.0, 36.0);
+        hotspots.push(hotspot(&ui, UiAction::BrightnessSet(step), area));
+    }
 
     UiFrame {
         scene: ui.into_scene(),
@@ -1752,8 +1753,11 @@ fn load_ui_asset(primary: &Path, fallback: Option<&Path>, names: &[&str]) -> Opt
         .flatten()
     {
         for name in names {
-            if let Ok(image) = load_image(&folder.join(name)) {
-                return Some(image);
+            let hd = name.replace(".png", "@2x.png");
+            for file in [hd.as_str(), name] {
+                if let Ok(image) = load_image(&folder.join(file)) {
+                    return Some(image);
+                }
             }
         }
     }

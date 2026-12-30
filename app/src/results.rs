@@ -81,11 +81,12 @@ struct RawAsset {
     id: AssetId,
     width: u32,
     height: u32,
+    scale: u32,
     pixels: Vec<u8>,
 }
 
-const ATLAS_WIDTH: u32 = 2048;
-const ATLAS_HEIGHT: u32 = 1024;
+const ATLAS_WIDTH: u32 = 4096;
+const ATLAS_HEIGHT: u32 = 4096;
 const ATLAS_PADDING: u32 = 2;
 
 /// Build the stable-results texture only when the results screen is shown.
@@ -115,41 +116,18 @@ pub fn load_results_assets(folder: &Path, rank: Option<ScoreRank>) -> Result<Loa
     // foxy2920 does not define the mania hit-count labels; the C# result screen
     // falls back to the default stable images. Embed those exact images too so
     // the port matches the C# screen while remaining self-contained.
-    push_embedded(
-        &mut raws,
-        AssetId::Label300,
-        include_bytes!("../assets/stable/mania-hit300.png"),
-    )?;
-    push_embedded(
-        &mut raws,
-        AssetId::Label300g,
-        include_bytes!("../assets/stable/mania-hit300g.png"),
-    )?;
-    push_embedded(
-        &mut raws,
-        AssetId::Label200,
-        include_bytes!("../assets/stable/mania-hit200.png"),
-    )?;
-    push_embedded(
-        &mut raws,
-        AssetId::Label100,
-        include_bytes!("../assets/stable/mania-hit100.png"),
-    )?;
-    push_embedded(
-        &mut raws,
-        AssetId::Label50,
-        include_bytes!("../assets/stable/mania-hit50.png"),
-    )?;
-    push_embedded(
-        &mut raws,
-        AssetId::Label0,
-        include_bytes!("../assets/stable/mania-hit0.png"),
-    )?;
+    push_label(&mut raws, AssetId::Label300, folder, "mania-hit300", include_bytes!("../assets/stable/mania-hit300.png"))?;
+    push_label(&mut raws, AssetId::Label300g, folder, "mania-hit300g", include_bytes!("../assets/stable/mania-hit300g.png"))?;
+    push_label(&mut raws, AssetId::Label200, folder, "mania-hit200", include_bytes!("../assets/stable/mania-hit200.png"))?;
+    push_label(&mut raws, AssetId::Label100, folder, "mania-hit100", include_bytes!("../assets/stable/mania-hit100.png"))?;
+    push_label(&mut raws, AssetId::Label50, folder, "mania-hit50", include_bytes!("../assets/stable/mania-hit50.png"))?;
+    push_label(&mut raws, AssetId::Label0, folder, "mania-hit0", include_bytes!("../assets/stable/mania-hit0.png"))?;
 
     // A tiny opaque white swatch lets headers/buttons and bitmap text be drawn
     // in the same textured pass as the skin images, above the results panel.
     raws.push(RawAsset {
         id: AssetId::White,
+        scale: 1,
         width: 4,
         height: 4,
         pixels: vec![255; 4 * 4 * 4],
@@ -222,6 +200,23 @@ fn push_optional(
     read_asset(raws, id, &path)
 }
 
+fn push_label(
+    raws: &mut Vec<RawAsset>,
+    id: AssetId,
+    folder: &Path,
+    name: &str,
+    fallback: &[u8],
+) -> Result<()> {
+    for file in [format!("{name}.png"), format!("{name}-0.png")] {
+        let path = folder.join(&file);
+        let hd = folder.join(file.replace(".png", "@2x.png"));
+        if path.is_file() || hd.is_file() {
+            return read_asset(raws, id, &path);
+        }
+    }
+    push_embedded(raws, id, fallback)
+}
+
 fn push_embedded(raws: &mut Vec<RawAsset>, id: AssetId, bytes: &[u8]) -> Result<()> {
     let image = image::load_from_memory(bytes)
         .context("decode embedded stable results label")?
@@ -230,31 +225,45 @@ fn push_embedded(raws: &mut Vec<RawAsset>, id: AssetId, bytes: &[u8]) -> Result<
 
     // The default stable labels are supplied at @2x. Keep the logical size in
     // the atlas and draw them at the stable LegacyRankingElement scale.
-    let image = image::imageops::resize(
-        &image,
-        (width / 2).max(1),
-        (height / 2).max(1),
-        image::imageops::FilterType::Triangle,
-    );
 
     raws.push(RawAsset {
         id,
-        width: (width / 2).max(1),
-        height: (height / 2).max(1),
+        width,
+        height,
+        scale: 2,
         pixels: image.into_raw(),
     });
     Ok(())
 }
 
 fn read_asset(raws: &mut Vec<RawAsset>, id: AssetId, path: &Path) -> Result<()> {
+    // Prefer the HD file next to the requested one.
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let hd = path.with_file_name(format!("{stem}@2x.png"));
+    let scale = if hd.is_file() || stem.ends_with("@2x") { 2 } else { 1 };
+    let path = if hd.is_file() { hd.as_path() } else { path };
     let image = image::open(path)
         .with_context(|| format!("open results image {}", path.display()))?
         .to_rgba8();
+    let mut image = image;
+    if matches!(id, AssetId::Digit(_)) {
+        let inked: Vec<u32> = image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| pixel[3] > 24)
+            .map(|(_, y, _)| y)
+            .collect();
+        if let (Some(&top), Some(&bottom)) = (inked.iter().min(), inked.iter().max()) {
+            // Even height so @2x halves cleanly.
+            let rows = ((bottom - top + 2) & !1).min(image.height() - top);
+            image = image::imageops::crop_imm(&image, 0, top, image.width(), rows).to_image();
+        }
+    }
     let (width, height) = image.dimensions();
     raws.push(RawAsset {
         id,
         width,
         height,
+        scale,
         pixels: image.into_raw(),
     });
     Ok(())
@@ -303,8 +312,8 @@ fn pack_assets(raws: Vec<RawAsset>) -> Result<(SkinAtlas, HashMap<AssetId, TexIm
                     (cursor_x + raw.width) as f32 / width as f32,
                     (cursor_y + raw.height) as f32 / height as f32,
                 ],
-                width: raw.width as f32,
-                height: raw.height as f32,
+                width: (raw.width / raw.scale) as f32,
+                height: (raw.height / raw.scale) as f32,
             },
         );
 
@@ -377,8 +386,8 @@ fn build_skin_results_scene(
         &mut ui,
         assets,
         &score_text,
-        352.0,
-        150.4,
+        350.0,
+        200.0,
         1.3,
         0.0,
         2.0,
@@ -392,18 +401,18 @@ fn build_skin_results_scene(
         &mut ui,
         assets,
         &format!("{}X", results.score.highest_combo),
-        24.0,
-        528.0,
-        1.12,
+        46.0,
+        634.0,
+        1.05,
         white,
     );
     draw_value(
         &mut ui,
         assets,
         &format!("{:.2}%", results.score.accuracy * 100.0),
-        310.0,
-        528.0,
-        1.12,
+        316.0,
+        634.0,
+        1.05,
         white,
     );
 
@@ -428,14 +437,14 @@ fn build_skin_results_scene(
 
     for (label, x, y, value) in count_labels {
         ui.image_centered(label, x, y, 0.5, [1.0, 1.0, 1.0, 1.0]);
-        let value_x = if x < 200.0 { 128.0 } else { 448.0 };
+        let value_x = if x < 200.0 { 134.0 } else { 458.0 };
         draw_value(
             &mut ui,
             assets,
             &format!("{value}X"),
             value_x,
-            y - 25.6,
-            1.12,
+            y - 14.0,
+            1.05,
             white,
         );
     }
@@ -445,9 +454,9 @@ fn build_skin_results_scene(
         &mut ui,
         assets,
         &format!("{}X", count(HitResult::Miss)),
-        448.0,
-        448.0 - 25.6,
-        1.12,
+        458.0,
+        448.0 - 14.0,
+        1.05,
         white,
     );
 
@@ -631,17 +640,16 @@ fn draw_digits_centered(
     spacing: f32,
     color: [f32; 4],
 ) {
-    let count = text.chars().count() as f32;
-    let width = count * 25.0 * scale - (count - 1.0).max(0.0) * overlap * scale
-        + (count - 1.0).max(0.0) * spacing * scale;
-    let top = center_y - 15.0 * scale;
+    let width: f32 = text
+        .chars()
+        .filter_map(|c| c.to_digit(10))
+        .map(|d| (assets.digits[d as usize].width + spacing - overlap) * scale)
+        .sum();
     let mut cursor = center_x - width * 0.5;
-
-    for character in text.chars() {
-        if let Some(digit) = character.to_digit(10) {
-            ui.image(&assets.digits[digit as usize], cursor, top, scale, color);
-            cursor += (25.0 - overlap + spacing) * scale;
-        }
+    for digit in text.chars().filter_map(|c| c.to_digit(10)) {
+        let image = &assets.digits[digit as usize];
+        ui.image(image, cursor, center_y - image.height * scale * 0.5, scale, color);
+        cursor += (image.width + spacing - overlap) * scale;
     }
 }
 
@@ -660,27 +668,22 @@ fn draw_value(
         match character {
             '0'..='9' => {
                 let digit = character.to_digit(10).unwrap() as usize;
-                ui.image(&assets.digits[digit], cursor, y, scale, color);
-                cursor += (25.0 - 10.0) * scale;
-            }
-            'X' => {
-                let bitmap_scale = 1.6 * scale;
-                let padding = 5.0 * scale;
-                let top = y + 24.0 * scale - 7.0 * bitmap_scale;
-                ui.text("X", cursor + padding, top, bitmap_scale, color);
-                cursor += padding + 5.0 * bitmap_scale + 2.0 * scale;
+                // `y` is the vertical centre of the value.
+                let image = &assets.digits[digit];
+                ui.image(image, cursor, y - image.height * scale * 0.5, scale, color);
+                cursor += image.width * scale;
             }
             '.' => {
                 let bitmap_scale = 1.6 * scale;
                 let padding = 4.0 * scale;
-                let top = y + 24.0 * scale - 7.0 * bitmap_scale;
+                let top = y + assets.digits[0].height * scale * 0.5 - 7.0 * bitmap_scale;
                 ui.text(".", cursor + padding, top, bitmap_scale, color);
                 cursor += padding + 4.0 * bitmap_scale;
             }
             '%' => {
                 let bitmap_scale = 1.5 * scale;
                 let padding = 5.0 * scale;
-                let top = y + 24.0 * scale - 7.0 * bitmap_scale;
+                let top = y - assets.digits[0].height * scale * 0.5;
                 ui.text("%", cursor + padding, top, bitmap_scale, color);
                 cursor += padding + 5.0 * bitmap_scale;
             }

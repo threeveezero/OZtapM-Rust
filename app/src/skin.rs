@@ -96,6 +96,7 @@ pub struct Skin {
     pub combo_digits: Option<[SkinRegion; 10]>,
     /// Hit300g, Hit300, Hit200, Hit100, Hit50, Hit0 in that order.
     pub judgement_images: [Option<SkinRegion>; 6],
+    pub stage_hint: Option<SkinRegion>,
     /// Score/accuracy HUD placement from the skin's lazer HUD layout JSON.
     pub hud_layout: HudLayout,
     pub score_overlap: f32,
@@ -159,6 +160,24 @@ impl Slot {
             Self::Tail => format!("noteimage{column}t"),
             Self::Key => format!("keyimage{column}"),
             Self::KeyDown => format!("keyimage{column}d"),
+        }
+    }
+
+    fn default_name(self, column: usize, key_count: usize) -> String {
+        let kind = if key_count % 2 == 1 && column == key_count / 2 {
+            "S"
+        } else if column.min(key_count - 1 - column) % 2 == 0 {
+            "1"
+        } else {
+            "2"
+        };
+        match self {
+            Self::Note => format!("mania-note{kind}"),
+            Self::Head => format!("mania-note{kind}H"),
+            Self::Body => format!("mania-note{kind}L"),
+            Self::Tail => format!("mania-note{kind}T"),
+            Self::Key => format!("mania-key{kind}"),
+            Self::KeyDown => format!("mania-key{kind}D"),
         }
     }
 
@@ -264,10 +283,10 @@ impl Skin {
             let mut column_slots = Vec::new();
 
             for slot in Slot::all() {
-                let Some(name) = section.get(&slot.config_key(column)) else {
-                    column_slots.push(None);
-                    continue;
-                };
+                // A skin may list only some columns; osu! fills the rest with
+                // its standard names (1 and 2 alternate, S is the middle).
+                let fallback = slot.default_name(column, key_count);
+                let name = section.get(&slot.config_key(column)).unwrap_or(&fallback);
 
                 if name.trim().is_empty() || name.eq_ignore_ascii_case("blank") {
                     column_slots.push(None);
@@ -341,9 +360,8 @@ impl Skin {
         .iter()
         .enumerate()
         {
-            let Some(name) = section.get(*key) else {
-                continue;
-            };
+            let fallback = format!("mania-{key}");
+            let name = section.get(*key).map_or(fallback.as_str(), |value| value.as_str());
             if name.trim().is_empty() || name.eq_ignore_ascii_case("blank") {
                 continue;
             }
@@ -358,6 +376,20 @@ impl Skin {
                 &mut warnings,
             );
         }
+
+        // The hit-position artwork (the glowing line in osu!).
+        let hint_name = section
+            .get("stagehint")
+            .map_or("mania-stage-hint", |value| value.as_str());
+        let stage_hint_index = load_named_image(
+            folder,
+            hint_name,
+            ImageKind::Full,
+            &mut images,
+            &mut image_cache,
+            &mut missing_names,
+            &mut warnings,
+        );
 
         let mut score_indices = [None; 10];
         for digit in 0..10 {
@@ -460,6 +492,7 @@ impl Skin {
             combo_hold_colour,
             combo_digits,
             judgement_images,
+            stage_hint: stage_hint_index.map(|index| regions[index]),
             hud_layout,
             score_overlap,
             score_digits,
@@ -954,18 +987,18 @@ fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
     let name_lower = name.to_ascii_lowercase();
     let mut file_names = Vec::new();
     if name_lower.ends_with(".png") {
-        file_names.push(name.clone());
         if !name_lower.contains("@2x") {
             file_names.push(format!("{}@2x.png", &name[..name.len() - 4]));
         }
+        file_names.push(name.clone());
         if !name_lower.contains("-0") {
             file_names.push(format!("{}-0.png", &name[..name.len() - 4]));
         }
     } else {
-        file_names.push(format!("{name}.png"));
         if !name_lower.contains("@2x") {
             file_names.push(format!("{name}@2x.png"));
         }
+        file_names.push(format!("{name}.png"));
         file_names.push(name.clone());
         file_names.push(format!("{name}-0.png"));
     }
@@ -1048,26 +1081,15 @@ fn load_hud_png(path: &Path) -> Result<AtlasImage> {
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.to_ascii_lowercase().ends_with("@2x"));
 
-    // HUD artwork only needs its logical resolution. The foxy judgment images
-    // are supplied at @2x (up to 452x262); halving them saves a large amount of
-    // atlas space while rendering at exactly the same on-screen size.
-    let image = if high_resolution {
-        image::imageops::resize(
-            &image,
-            (source_width / 2).max(1),
-            (source_height / 2).max(1),
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        image
-    };
+    // Keep every pixel; only the on-screen (logical) size is halved for @2x.
+    let scale = if high_resolution { 2.0 } else { 1.0 };
     let (width, height) = image.dimensions();
 
     Ok(AtlasImage {
         width,
         height,
-        logical_width: width as f32,
-        logical_height: height as f32,
+        logical_width: width as f32 / scale,
+        logical_height: height as f32 / scale,
         aspect: height as f32 / width.max(1) as f32,
         body_fade_end_v: 0.0,
         rgba: image.into_raw(),
@@ -1096,7 +1118,12 @@ fn load_body_texture(path: &Path) -> Result<AtlasImage> {
         1.0
     };
 
-    let image = if source_height > target_height {
+    // Very tall (cascading) bodies keep their top rows at full detail: that is
+    // more than a screen's worth. The logical height stays the source height.
+    let tall = source_height >= source_width.saturating_mul(8) && source_height > 2048;
+    let image = if tall {
+        image::imageops::crop_imm(&image, 0, 0, source_width, 2048).to_image()
+    } else if source_height > target_height {
         image::imageops::resize(
             &image,
             source_width,
@@ -1112,7 +1139,7 @@ fn load_body_texture(path: &Path) -> Result<AtlasImage> {
         width,
         height,
         logical_width: width as f32,
-        logical_height: height as f32,
+        logical_height: if tall { source_height as f32 } else { height as f32 },
         aspect: height as f32 / width.max(1) as f32,
         body_fade_end_v,
         rgba: image.into_raw(),
@@ -1121,12 +1148,13 @@ fn load_body_texture(path: &Path) -> Result<AtlasImage> {
 
 fn pack_images(images: &[AtlasImage]) -> Result<(u32, u32, Vec<u8>, Vec<SkinRegion>)> {
     const PADDING: u32 = 2;
-    const CANDIDATES: [(u32, u32); 5] = [
+    const CANDIDATES: [(u32, u32); 6] = [
         (1024, 1024),
         (2048, 1024),
         (2048, 2048),
         (4096, 2048),
         (4096, 4096),
+        (8192, 4096),
     ];
 
     for (atlas_width, atlas_height) in CANDIDATES {
