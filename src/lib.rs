@@ -23,6 +23,7 @@ pub mod mania_objects;
 pub mod mania_play;
 pub mod mania_replay;
 pub mod mania_score;
+pub mod mania_star;
 pub mod mania_scroll;
 pub mod mods;
 pub mod path_approximator;

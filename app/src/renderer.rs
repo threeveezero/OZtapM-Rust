@@ -11,10 +11,24 @@ use crate::pacing::PacingMode;
 use crate::scene::{Scene, SkinVertex, Vertex};
 use crate::skin::SkinAtlas;
 
+const WALLPAPER_FADE_SECONDS: f32 = 2.8;
+struct BackgroundFade {
+    bind_group: wgpu::BindGroup,
+    vertices: Vec<SkinVertex>,
+    started: std::time::Instant,
+}
+
+fn wallpaper_mix(seconds: f32) -> f32 {
+    let t = (seconds / WALLPAPER_FADE_SECONDS).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 const INITIAL_VERTEX_CAPACITY: usize = 16_384;
 const INITIAL_SKIN_VERTEX_CAPACITY: usize = 8_192;
 
 pub struct Renderer {
+    pub fullscreen: bool,
+    description: String,
     /// Black overlay strength for screen transitions.
     pub fade: f32,
     surface: wgpu::Surface<'static>,
@@ -38,6 +52,7 @@ pub struct Renderer {
     ui_vertex_capacity: usize,
     ui_foreground_buffer: Option<wgpu::Buffer>,
     ui_foreground_capacity: usize,
+    background_fade: Option<BackgroundFade>,
 }
 
 impl Renderer {
@@ -51,18 +66,33 @@ impl Renderer {
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
-        let surface = instance.create_surface(window)?;
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .ok_or_else(|| anyhow!("no compatible graphics adapter"))?;
+        // DirectX 12 is the best supported path on Windows. Vulkan in full
+        // screen has been seen to hang the display driver, so it is only the
+        // fallback there.
+        let choices: &[wgpu::Backends] = if cfg!(windows) {
+            &[wgpu::Backends::DX12, wgpu::Backends::PRIMARY]
+        } else {
+            &[wgpu::Backends::PRIMARY]
+        };
+        let mut found = None;
+        for &backends in choices {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends,
+                ..Default::default()
+            });
+            let surface = instance.create_surface(window.clone())?;
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                }));
+            if let Some(adapter) = adapter {
+                found = Some((surface, adapter));
+                break;
+            }
+        }
+        let (surface, adapter) = found.ok_or_else(|| anyhow!("no compatible graphics adapter"))?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -74,6 +104,11 @@ impl Renderer {
         ))
         .context("create graphics device")?;
 
+        let info = adapter.get_info();
+        let description = format!(
+            "{} | {:?} | {:?} | driver {} {}",
+            info.name, info.device_type, info.backend, info.driver, info.driver_info
+        );
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
             .formats
@@ -170,6 +205,10 @@ impl Renderer {
             };
 
         Ok(Self {
+
+            fullscreen: false,
+
+            description,
             fade: 0.0,
             surface,
             device,
@@ -192,6 +231,7 @@ impl Renderer {
             ui_vertex_capacity: 0,
             ui_foreground_buffer: None,
             ui_foreground_capacity: 0,
+            background_fade: None,
         })
     }
 
@@ -248,8 +288,18 @@ impl Renderer {
     /// the pause overlay. This atlas is independent of the gameplay skin atlas,
     /// so a background/pause layer can be composed around the playfield.
     pub fn set_ui_atlas(&mut self, atlas: SkinAtlas) -> Result<()> {
+        self.set_ui_atlas_with_fade(atlas, None)
+    }
+
+    /// Retain only the previous background texture, never its menu controls.
+    /// Blend wallpaper directly into wallpaper; no black transition overlay.
+    pub fn set_ui_atlas_with_fade(&mut self, atlas: SkinAtlas, previous: Option<Scene>) -> Result<()> {
         let (pipeline, bind_group) =
             create_skin_resources(&self.device, &self.queue, self.config.format, atlas)?;
+        if let (Some(previous), Some(old)) = (previous, self.ui_bind_group.take()) {
+            self.background_fade = Some(BackgroundFade { bind_group: old,
+                vertices: previous.textured, started: std::time::Instant::now() });
+        }
         self.ui_pipeline = Some(pipeline);
         self.ui_bind_group = Some(bind_group);
         if self.ui_vertex_buffer.is_none() {
@@ -269,16 +319,34 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn clear_background_fade(&mut self) { self.background_fade = None; }
+
     /// Re-select the present mode after a pacing or frame-cap change. An
     /// unlimited cap always selects an unlocked immediate mode, even if a
     /// display-synchronised pacing mode was saved alongside it.
     pub fn set_pacing(&mut self, pacing: PacingMode, uncapped: bool) -> Result<()> {
-        let present_mode = choose_present_mode(&self.available_present_modes, pacing, uncapped);
+        let mut present_mode = choose_present_mode(&self.available_present_modes, pacing, uncapped);
+        // Never tear in full screen: unsynchronised flips there can upset drivers.
+        if self.fullscreen && present_mode == wgpu::PresentMode::Immediate {
+            present_mode = if self
+                .available_present_modes
+                .contains(&wgpu::PresentMode::Mailbox)
+            {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::Fifo
+            };
+        }
         if present_mode != self.config.present_mode {
             self.config.present_mode = present_mode;
             self.surface.configure(&self.device, &self.config);
         }
         Ok(())
+    }
+
+    /// Graphics card and present mode, for the performance log.
+    pub fn description(&self) -> String {
+        format!("{} | present {:?}", self.description, self.config.present_mode)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -336,6 +404,8 @@ impl Renderer {
                     .get_current_texture()
                     .context("acquire surface texture after reconfigure")?
             }
+            // The display is busy: drop this frame and try the next one.
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
 
@@ -406,6 +476,15 @@ impl Renderer {
         gameplay: Option<&Scene>,
         foreground: Option<&Scene>,
     ) -> Result<()> {
+        self.render_composed(background, gameplay, foreground, false)
+    }
+
+    pub fn render_menu_preview(&mut self, background: &Scene, foreground: &Scene, preview: &Scene) -> Result<()> {
+        self.render_composed(Some(background), Some(preview), Some(foreground), true)
+    }
+
+    fn render_composed(&mut self, background: Option<&Scene>, gameplay: Option<&Scene>,
+        foreground: Option<&Scene>, preview_on_top: bool) -> Result<()> {
         let mut gameplay_colored = 0usize;
         let mut gameplay_textured = 0usize;
         if let Some(scene) = gameplay {
@@ -443,7 +522,30 @@ impl Renderer {
             }
         }
 
-        let background_vertices = background.map_or(0, |scene| scene.textured.len());
+        if self.background_fade.as_ref().is_some_and(|fade|
+            fade.started.elapsed().as_secs_f32() >= WALLPAPER_FADE_SECONDS) {
+            self.background_fade = None;
+        }
+        let previous_count = self.background_fade.as_ref().filter(|_| background.is_some())
+            .map_or(0, |fade| fade.vertices.len());
+        let mut background_upload = Vec::new();
+        if let Some(scene) = background {
+            if let Some(fade) = &self.background_fade {
+                let (w, h) = (self.config.width as f32, self.config.height as f32);
+                let k = (w / 1366.0).min(h / 768.0);
+                background_upload.extend(fade.vertices.iter().map(|v| {
+                    let mut v = *v;
+                    v.position[0] *= 1366.0 * k / w;
+                    v.position[1] *= 768.0 * k / h;
+                    v
+                }));
+                let alpha = wallpaper_mix(fade.started.elapsed().as_secs_f32());
+                background_upload.extend(scene.textured.iter().map(|v| {
+                    let mut v = *v; v.color[3] *= alpha; v
+                }));
+            } else { background_upload.extend_from_slice(&scene.textured); }
+        }
+        let background_vertices = background_upload.len();
         if background_vertices > self.ui_vertex_capacity {
             self.ui_vertex_capacity = background_vertices.next_power_of_two();
             self.ui_vertex_buffer = Some(create_vertex_buffer::<SkinVertex>(
@@ -452,9 +554,9 @@ impl Renderer {
             ));
         }
         if background_vertices > 0 {
-            if let (Some(scene), Some(buffer)) = (background, &self.ui_vertex_buffer) {
+            if let Some(buffer) = &self.ui_vertex_buffer {
                 self.queue
-                    .write_buffer(buffer, 0, bytemuck::cast_slice(&scene.textured));
+                    .write_buffer(buffer, 0, bytemuck::cast_slice(&background_upload));
             }
         }
 
@@ -481,6 +583,8 @@ impl Renderer {
                     .get_current_texture()
                     .context("acquire surface texture after reconfigure")?
             }
+            // The display is busy: drop this frame and try the next one.
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let view = frame
@@ -513,13 +617,18 @@ impl Renderer {
                 if first { clear() } else { wgpu::LoadOp::Load },
             );
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..background_vertices as u32, 0..1);
+            if previous_count > 0 {
+                pass.set_bind_group(0, &self.background_fade.as_ref().unwrap().bind_group, &[]);
+                pass.draw(0..previous_count as u32, 0..1);
+            }
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(previous_count as u32..background_vertices as u32, 0..1);
             first = false;
         }
 
-        if gameplay_colored > 0 || gameplay_textured > 0 {
+        for layer in 0..2 {
+        if preview_on_top == (layer == 1) && (gameplay_colored > 0 || gameplay_textured > 0) {
             let mut pass = begin_render_pass(
                 &mut encoder,
                 &view,
@@ -545,7 +654,7 @@ impl Renderer {
             first = false;
         }
 
-        if ui_ready && foreground_vertices > 0 {
+        if layer == 0 && ui_ready && foreground_vertices > 0 {
             let pipeline = self.ui_pipeline.as_ref().unwrap();
             let bind_group = self.ui_bind_group.as_ref().unwrap();
             let buffer = self.ui_foreground_buffer.as_ref().unwrap();
@@ -559,6 +668,7 @@ impl Renderer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..foreground_vertices as u32, 0..1);
             first = false;
+        }
         }
 
         if first {
@@ -639,6 +749,28 @@ fn choose_present_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_crossfade_is_slow_monotonic_and_blends_without_a_black_dip() {
+        assert_eq!(wallpaper_mix(0.0), 0.0);
+        assert_eq!(wallpaper_mix(WALLPAPER_FADE_SECONDS), 1.0);
+        assert_eq!(wallpaper_mix(WALLPAPER_FADE_SECONDS * 0.5), 0.5);
+        assert!(wallpaper_mix(0.3) < 0.04);
+        let (old, new) = ([0.8, 0.4, 0.2], [0.2, 0.6, 0.9]);
+        let mut previous = 0.0;
+        for step in 0..=280 {
+            let mix = wallpaper_mix(step as f32 / 100.0);
+            assert!(mix >= previous);
+            previous = mix;
+            for channel in 0..3 {
+                // Old stays opaque below the new image: its contribution is
+                // 1-alpha, not a second fade-to-zero through black.
+                let pixel = old[channel] * (1.0 - mix) + new[channel] * mix;
+                assert!(pixel >= old[channel].min(new[channel]) - 0.00001);
+                assert!(pixel <= old[channel].max(new[channel]) + 0.00001);
+            }
+        }
+    }
 
     #[test]
     fn present_mode_selection_respects_uncapped_and_pacing() {

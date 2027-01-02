@@ -6,18 +6,32 @@
 //! screen, so no font dependency or text renderer is introduced.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use fontdue::{Font, FontSettings};
 use image::{imageops::FilterType, RgbaImage};
 
 use crate::library::Library;
+use crate::profiles::{date_label, Profiles, Record, MAX_PROFILES};
 use crate::results::{TexImage, Ui};
 use crate::scene::Scene;
+use crate::screensaver::{Screensaver, LOGO_HEIGHT};
 use crate::skin::SkinAtlas;
 use crate::{key_code_label, Settings};
+
+#[path = "song_select_ui.rs"]
+mod song_select_ui;
+#[path = "button_art.rs"]
+mod button_art;
+pub use song_select_ui::{build_song_browser, add_browser_records, add_browser_profile};
+
+/// Foreground-only opacity; callers keep the background on its own layer.
+pub fn fade_scene(scene: &mut Scene, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    for vertex in &mut scene.colored { vertex.color[3] *= alpha; }
+    for vertex in &mut scene.textured { vertex.color[3] *= alpha; }
+}
 
 const ATLAS_SIZE: u32 = 2048;
 const BASE_WIDTH: f32 = 1366.0;
@@ -47,8 +61,23 @@ struct FontAtlas {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
+    SelectChart(usize, usize),
+    FilterKeys(usize),
+    ToggleChartPreview,
+    FocusSongSearch,
+    ToggleMusicControls,
+    ToggleSongPause,
+    SeekSong(i32),
+    SeekSongPercent(u8),
+    CheckGithubUpdate,
+    ToggleUpscroll,
     PlayGame,
     OpenSettings,
+    OpenLibrary,
+    LibraryBack,
+    ChooseSongsFolder,
+    RescanSongs,
+    DisconnectSongs,
     Quit,
     SelectPack(usize),
     SelectDifficulty(usize),
@@ -83,6 +112,7 @@ pub enum UiAction {
     OpenModeSelect,
     SetManualPlay,
     SetAutoPlay,
+    CycleJudgement,
     RateStepDown,
     RateStepUp,
     RateFineDown,
@@ -91,6 +121,26 @@ pub enum UiAction {
     ModeSelectBack,
     BrightnessDown,
     BrightnessUp,
+    VolumeSet(u8),
+    ChooseWallpaper,
+    DefaultWallpaper,
+    MusicDown,
+    MusicUp,
+    EffectsDown,
+    EffectsUp,
+    BindVolumeUp,
+    BindVolumeDown,
+    SkinPrev,
+    SkinNext,
+    OpenProfiles,
+    SelectProfile(usize),
+    NewProfile,
+    RenameProfile,
+    ChangeAvatar,
+    ProfilesBack,
+    ViewRecord(usize),
+    WatchReplay,
+    PauseInfo,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +168,9 @@ pub struct UiAssets {
     pub background: TexImage,
     pub white: TexImage,
     pub logo: TexImage,
+    pub github: TexImage,
     pub menu_button: Option<TexImage>,
+    pub accent_button: TexImage,
     pub pause_overlay: Option<TexImage>,
     pub pause_continue: Option<TexImage>,
     pub pause_retry: Option<TexImage>,
@@ -127,26 +179,25 @@ pub struct UiAssets {
     pub song_preview_image: Option<TexImage>,
     pub active_text: [f32; 4],
     pub inactive_text: [f32; 4],
+    pub avatars: Vec<Option<TexImage>>,
     font: FontAtlas,
 }
 
 impl UiAssets {
-    /// Take the packed atlas for upload while keeping the UV regions for scene
-    /// construction. The replacement placeholder is never used for rendering.
-    pub fn take_atlas(&mut self) -> SkinAtlas {
-        std::mem::replace(
-            &mut self.atlas,
-            SkinAtlas {
-                width: 1,
-                height: 1,
-                pixels: vec![0; 4],
-            },
-        )
+    /// Upload independently of scene construction; card scrolling never needs
+    /// a new atlas because cards contain text and stars only.
+    pub fn atlas_for_upload(&self) -> SkinAtlas {
+        SkinAtlas { width: self.atlas.width, height: self.atlas.height,
+            pixels: self.atlas.pixels.clone() }
     }
 
     /// Build one UI atlas. `background` is the selected beatmap background;
     /// when `None`, the skin's `menu-background` is used for the main menu.
-    pub fn build(skin_folder: &Path, background: Option<&Path>) -> Result<Self> {
+    pub fn build(
+        skin_folder: &Path,
+        background: Option<&Path>,
+        avatar_files: &[Option<std::path::PathBuf>],
+    ) -> Result<Self> {
         let bundled = crate::default_skin();
         // Do not fall back to a beatmap background over the skin's own menu
         // background; a missing map background must not replace skin art.
@@ -166,12 +217,11 @@ impl UiAssets {
             .ok_or_else(|| anyhow::anyhow!("no menu or beatmap background image available"))?;
         let background_image = fit_background(background_image);
 
-        let menu_button = load_ui_asset(
-            skin_folder,
-            bundled.as_deref(),
-            &["menu-button-background.png"],
-        )
-        .map(|image| fit_ui_box(image, 960, 128)); // the font starts just below
+        // The game's own button art, the same whichever skin is active.
+        let menu_button = Some(
+            image::load_from_memory(include_bytes!("../assets/button.png"))?.to_rgba8(),
+        );
+        let accent_button = supplied_button_image()?;
         let pause_overlay = load_ui_asset(
             skin_folder,
             bundled.as_deref(),
@@ -213,6 +263,8 @@ impl UiAssets {
         let menu_button_region = menu_button
             .as_ref()
             .and_then(|image| atlas.place(image, 0, 1680));
+        let accent_button_region = atlas.place(&accent_button, 340, 1680)
+            .ok_or_else(|| anyhow!("accent button does not fit the UI atlas"))?;
         let pause_overlay_region = pause_overlay
             .as_ref()
             .and_then(|image| atlas.place(image, 0, BACKGROUND_MAX_HEIGHT));
@@ -241,7 +293,22 @@ impl UiAssets {
         let white_region = atlas
             .place(&white_image, 1924, 0)
             .ok_or_else(|| anyhow::anyhow!("white swatch does not fit the UI atlas"))?;
+        let github_image = image::load_from_memory(include_bytes!("../assets/github.png"))?.to_rgba8();
+        let github_image = image::imageops::resize(&github_image, 64, 64, FilterType::Lanczos3);
+        let github_region = atlas.place(&github_image, 1924, 800)
+            .ok_or_else(|| anyhow!("GitHub mark does not fit the UI atlas"))?;
         let font = build_font_atlas(&mut atlas)?;
+        // Profile pictures share the free column right of the background.
+        let avatars = avatar_files
+            .iter()
+            .take(MAX_PROFILES)
+            .enumerate()
+            .map(|(index, file)| {
+                let image = load_image(file.as_deref()?).ok()?;
+                let image = fit_ui_box(image, 128, 128);
+                atlas.place(&image, 1920, 8 + index as u32 * 130)
+            })
+            .collect();
 
         let (active_text, inactive_text) = load_song_select_colours(skin_folder);
         Ok(Self {
@@ -253,13 +320,16 @@ impl UiAssets {
             background: background_image_region,
             white: white_region,
             logo: logo_region,
+            github: github_region,
             menu_button: menu_button_region,
+            accent_button: accent_button_region,
             pause_overlay: pause_overlay_region,
             pause_continue: pause_continue_region,
             pause_retry: pause_retry_region,
             pause_back: pause_back_region,
             fail_background: fail_background_region,
             song_preview_image: song_preview_image_region,
+            avatars,
             active_text,
             inactive_text,
             font,
@@ -416,8 +486,8 @@ fn fit_text_size(assets: &UiAssets, text: &str, max_width: f32, max_height: f32)
 pub fn build_main_menu(
     assets: &UiAssets,
     library: &Library,
-    auto_play: bool,
-    rate: f64,
+    _auto_play: bool,
+    _rate: f64,
     width: f32,
     height: f32,
 ) -> UiFrame {
@@ -431,33 +501,21 @@ pub fn build_main_menu(
     ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
     ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.55]);
 
-    let logo_height = 140.0;
+    // Match the reference's open centre: branding in the upper-right,
+    // primary navigation down the left, and a smaller exit below it.
+    // The avatar/name/clock block is composed separately in the upper-left.
+    let logo_height = 196.0;
     let logo_width = logo_height * assets.logo.width / assets.logo.height;
-    let logo_y = (202.0 - logo_height) * 0.5;
     ui.image_rect(
         &assets.logo,
-        683.0 - logo_width * 0.5,
-        logo_y,
+        BASE_WIDTH - 72.0 - logo_width,
+        80.0,
         logo_width,
         logo_height,
         [1.0; 4],
     );
-    draw_text_centered(
-        &mut ui,
-        assets,
-        &format!(
-            "MODE: {}   SPEED: {:.2}X",
-            if auto_play { "AUTO" } else { "MANUAL" },
-            rate
-        ),
-        683.0,
-        202.0,
-        22.0,
-        assets.active_text,
-    );
-
     let mut hotspots = Vec::new();
-    let play = (483.0, 238.0, 400.0, 76.0);
+    let play = (40.0, 360.0, 360.0, 80.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -470,20 +528,7 @@ pub fn build_main_menu(
     );
     hotspots.push(hotspot(&ui, UiAction::PlayGame, play));
 
-    let mode = (483.0, 328.0, 400.0, 76.0);
-    draw_menu_button(
-        &mut ui,
-        assets,
-        mode.0,
-        mode.1,
-        mode.2,
-        mode.3,
-        "MODE / SPEED",
-        false,
-    );
-    hotspots.push(hotspot(&ui, UiAction::OpenModeSelect, mode));
-
-    let settings = (483.0, 418.0, 400.0, 76.0);
+    let settings = (40.0, 476.0, 360.0, 80.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -496,7 +541,7 @@ pub fn build_main_menu(
     );
     hotspots.push(hotspot(&ui, UiAction::OpenSettings, settings));
 
-    let quit = (483.0, 508.0, 400.0, 76.0);
+    let quit = (40.0, 652.0, 220.0, 56.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -504,27 +549,227 @@ pub fn build_main_menu(
         quit.1,
         quit.2,
         quit.3,
-        "QUIT",
+        "EXIT",
         false,
     );
     hotspots.push(hotspot(&ui, UiAction::Quit, quit));
 
-    draw_text_centered(
+    draw_text(
         &mut ui,
         assets,
         &format!(
             "{} SONGS LOADED   -   DROP .OSZ / .OSK TO ADD   -   S SETTINGS   -   M MODE",
             library.packs.len()
         ),
-        683.0,
-        660.0,
+        40.0,
+        278.0,
         16.0,
         [0.75, 0.78, 0.84, 1.0],
     );
+    let version = format!("VERSION {VERSION}  /  {}", crate::updater::installed_version());
+    draw_text(&mut ui, assets, &version, 14.0, 740.0, 16.0, [1.0, 1.0, 1.0, 0.85]);
     UiFrame {
         scene: ui.into_scene(),
         hotspots,
     }
+}
+
+#[cfg(test)]
+mod main_menu_layout_tests {
+    use super::*;
+
+    #[test]
+    fn supplied_art_is_embedded_verbatim_cropped_and_has_its_own_safe_atlas_slot() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(button_art::PNG)),
+            "13d774ce4d02cc6d377f3a6a45d8dca5727347694f7f6946b10a96f8f37f3bea");
+        let image = supplied_button_image().unwrap();
+        assert_eq!(image.dimensions(), (286, 126));
+        assert_eq!(image.get_pixel(0, 0)[3], 0, "rounded corners stay transparent");
+        let center = image.get_pixel(143, 63);
+        assert_eq!(center[3], 255);
+        assert!(center[2] > center[1] && center[1] > center[0], "original deep blue is retained");
+        let skin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        let assets = UiAssets::build(&skin, None, &[]).unwrap();
+        let a = assets.accent_button.uv;
+        let mut others = vec![&assets.background, &assets.white, &assets.logo, &assets.github];
+        others.extend([assets.menu_button.as_ref(), assets.pause_overlay.as_ref(),
+            assets.pause_continue.as_ref(), assets.pause_retry.as_ref(), assets.pause_back.as_ref(),
+            assets.fail_background.as_ref(), assets.song_preview_image.as_ref()].into_iter().flatten());
+        others.extend(assets.font.glyphs.values().filter_map(|glyph| glyph.image.as_ref()));
+        for other in others {
+            let b = other.uv;
+            assert!(!(a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]), "atlas artwork overlaps");
+        }
+    }
+
+    #[test]
+    fn supplied_art_is_for_dense_settings_and_transport_not_primary_navigation_or_song_cards() {
+        let skin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        let assets = UiAssets::build(&skin, None, &[]).unwrap();
+        let library = Library::load_bundled();
+        let mut browser = crate::song_select::Browser::default();
+        let selected = browser.rebuild(&library, (0, 0)).unwrap();
+        browser.transport = true;
+        let accent = assets.accent_button.uv;
+        let main = build_main_menu(&assets, &library, false, 1.0, 1366.0, 768.0);
+        let transport = build_song_browser(&assets, &library, &browser, selected, 0.0, 0.55, 1366.0, 768.0);
+        let settings = build_settings(&assets, &crate::Settings::default(), 1366.0, 768.0);
+        let keybinds = build_keybinds(&assets, &crate::Settings::default(), None, None, 1366.0, 768.0);
+        for (frame, count, area) in [
+            (main, 0, (0.0, 0.0, 1366.0, 768.0)),
+            (transport, 45, (752.0, 120.0, 590.0, 94.0)),
+            (settings, 144, (0.0, 76.0, 1366.0, 620.0)),
+            (keybinds, 108, (80.0, 110.0, 1206.0, 522.0)),
+        ] {
+            let quads: Vec<_> = frame.scene.textured.chunks_exact(6).filter(|quad| quad.iter().all(|v|
+                v.uv[0] >= accent[0] && v.uv[0] <= accent[2]
+                && v.uv[1] >= accent[1] && v.uv[1] <= accent[3])).collect();
+            assert_eq!(quads.len(), count, "nine-sliced secondary controls only");
+            for quad in quads {
+                let (x, y, w, h) = area;
+                assert!(quad.iter().all(|v| {
+                    let px = (v.position[0] + 1.0) * 1366.0 * 0.5;
+                    let py = (1.0 - v.position[1]) * 768.0 * 0.5;
+                    px >= x - 0.01 && px <= x + w + 0.01 && py >= y - 0.01 && py <= y + h + 0.01
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn reference_menu_placement_scales_without_hiding_existing_controls() {
+        let skin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        let assets = UiAssets::build(&skin, None, &[]).unwrap();
+        let profiles = Profiles::load(None, "");
+        let overlaps = |a: &Hotspot, b: &Hotspot| {
+            a.x < b.x + b.width && a.x + a.width > b.x
+                && a.y < b.y + b.height && a.y + a.height > b.y
+        };
+        for (width, height) in [
+            (1366.0, 768.0), (1280.0, 720.0), (1920.0, 1080.0),
+            (2560.0, 1080.0), (1024.0, 768.0), (640.0, 480.0),
+        ] {
+            let mut frame = build_main_menu(&assets, &Library::default(), false, 1.0, width, height);
+            // Test the complete menu composition, not just its base buttons.
+            add_main_menu_profile(&mut frame, &assets, &profiles, width, height);
+            add_update_button(&mut frame, &assets, "CHECK FOR UPDATES", false, width, height);
+            assert_eq!(frame.hotspots.len(), 5);
+            assert!(!frame.hotspots.iter().any(|h| h.action == UiAction::OpenModeSelect));
+            let transform = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, None);
+            for (action, rect) in [
+                (UiAction::PlayGame, (40.0, 360.0, 360.0, 80.0)),
+                (UiAction::OpenSettings, (40.0, 476.0, 360.0, 80.0)),
+                (UiAction::Quit, (40.0, 652.0, 220.0, 56.0)),
+                (UiAction::OpenProfiles, (40.0, 30.0, 360.0, 100.0)),
+            ] {
+                let hit = frame.hotspots.iter().find(|hit| hit.action == action).unwrap();
+                let expected = transform.window_rect(rect.0, rect.1, rect.2, rect.3);
+                for (actual, expected) in [
+                    (hit.x, expected.0), (hit.y, expected.1),
+                    (hit.width, expected.2), (hit.height, expected.3),
+                ] { assert!((actual - expected).abs() < 0.01, "{action:?}"); }
+            }
+            for (index, hit) in frame.hotspots.iter().enumerate() {
+                assert!(hit.x >= 0.0 && hit.y >= 0.0
+                    && hit.x + hit.width <= width && hit.y + hit.height <= height);
+                assert_eq!(frame.hotspots.iter().filter(|other|
+                    other.contains(hit.x + hit.width * 0.5, hit.y + hit.height * 0.5)).count(), 1);
+                for other in &frame.hotspots[index + 1..] {
+                    assert!(!overlaps(hit, other), "{:?} overlaps {:?}", hit.action, other.action);
+                }
+            }
+            // Inspect the actual logo quad: upper-right, undistorted, with
+            // no clickable control covering it.
+            let uv = assets.logo.uv;
+            let quad = frame.scene.textured.chunks_exact(6).find(|quad|
+                quad[0].uv == [uv[0], uv[1]] && quad[2].uv == [uv[2], uv[3]]).unwrap();
+            let x = (quad[0].position[0] + 1.0) * width * 0.5;
+            let y = (1.0 - quad[0].position[1]) * height * 0.5;
+            let right = (quad[2].position[0] + 1.0) * width * 0.5;
+            let bottom = (1.0 - quad[2].position[1]) * height * 0.5;
+            // Reuse the rectangle helper only; this is never added as a hotspot.
+            let logo = Hotspot { action: UiAction::PlayGame, x, y, width: right - x, height: bottom - y };
+            assert!(x > width * 0.65 && y < height * 0.3 && right <= width && bottom <= height);
+            assert!((logo.width / logo.height - assets.logo.width / assets.logo.height).abs() < 0.001);
+            for hit in &frame.hotspots { assert!(!overlaps(&logo, hit), "logo overlaps {:?}", hit.action); }
+            let github = frame.hotspots.iter().find(|hit| hit.action == UiAction::CheckGithubUpdate).unwrap();
+            assert!(github.x > width * 0.9 && github.y > height * 0.9);
+        }
+    }
+
+    #[test]
+    fn profile_clock_updates_its_text_and_song_select_keeps_its_original_chip() {
+        assert_eq!(format_local_clock(0, 0, 0), "LOCAL 00:00:00");
+        assert_eq!(format_local_clock(9, 5, 7), "LOCAL 09:05:07");
+        assert_eq!(format_local_clock(23, 59, 59), "LOCAL 23:59:59");
+        #[cfg(windows)] {
+            let label = local_clock_label();
+            let parts: Vec<u16> = label.strip_prefix("LOCAL ").unwrap().split(':')
+                .map(|value| value.parse().unwrap()).collect();
+            assert_eq!(parts.len(), 3);
+            assert!(parts[0] < 24 && parts[1] < 60 && parts[2] < 60);
+        }
+        let skin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        let assets = UiAssets::build(&skin, None, &[]).unwrap();
+        let profiles = Profiles::load(None, "");
+        let empty = || UiFrame {
+            scene: Scene { colored: Vec::new(), textured: Vec::new() }, hotspots: Vec::new(),
+        };
+        let mut first = empty();
+        let mut second = empty();
+        draw_main_menu_profile(&mut first, &assets, &profiles, &format_local_clock(23, 59, 59), 1366.0, 768.0);
+        draw_main_menu_profile(&mut second, &assets, &profiles, &format_local_clock(0, 0, 0), 1366.0, 768.0);
+        assert!(first.scene.textured.len() != second.scene.textured.len()
+            || first.scene.textured.iter().zip(&second.scene.textured)
+                .any(|(a, b)| a.uv != b.uv || a.position != b.position));
+        assert!(text_width(&assets, "LOCAL 23:59:59", 20.0) <= 242.0);
+        for frame in [&first, &second] {
+            assert_eq!(frame.hotspots.len(), 1);
+            let hit = &frame.hotspots[0];
+            assert_eq!(hit.action, UiAction::OpenProfiles);
+            assert!((hit.x, hit.y, hit.width, hit.height) == (40.0, 30.0, 360.0, 100.0));
+            for vertex in &frame.scene.textured {
+                let x = (vertex.position[0] + 1.0) * 1366.0 * 0.5;
+                let y = (1.0 - vertex.position[1]) * 768.0 * 0.5;
+                assert!(x >= hit.x - 0.01 && y >= hit.y - 0.01
+                    && x <= hit.x + hit.width + 0.01 && y <= hit.y + hit.height + 0.01);
+            }
+        }
+        let mut song_select_chip = empty();
+        add_profile_chip(&mut song_select_chip, &assets, &profiles, 1366.0, 768.0);
+        let hit = &song_select_chip.hotspots[0];
+        assert_eq!(hit.action, UiAction::OpenProfiles);
+        assert_eq!((hit.x, hit.y, hit.width, hit.height), (1112.0, 10.0, 244.0, 56.0));
+    }
+}
+
+/// Screen-edge anchoring keeps this in the actual bottom-right corner even
+/// when the main menu itself is letterboxed on an ultrawide window.
+pub fn add_update_button(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    status: &str,
+    busy: bool,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, width, height, Some(assets.white.uv));
+    let scale = (height / BASE_HEIGHT).max(0.25);
+    let size = 44.0 * scale;
+    let margin = 14.0 * scale;
+    let area = (width - size - margin, height - size - margin, size, size);
+    ui.rect(area.0 - 2.0 * scale, area.1 - 2.0 * scale, size + 4.0 * scale, size + 4.0 * scale, [1.0, 1.0, 1.0, 0.6]);
+    ui.image_rect(&assets.github, area.0, area.1, size, size, [1.0, 1.0, 1.0, if busy { 0.55 } else { 1.0 }]);
+    let font_size = 13.0 * scale;
+    let label_width = text_width(assets, status, font_size);
+    let label_x = area.0 - 12.0 * scale - label_width;
+    ui.rect(label_x - 6.0 * scale, area.1 + 8.0 * scale, label_width + 12.0 * scale, 28.0 * scale, [0.0, 0.0, 0.0, 0.75]);
+    draw_text(&mut ui, assets, status, label_x, area.1 + 14.0 * scale, font_size, [1.0; 4]);
+    if !busy {
+        frame.hotspots.push(hotspot(&ui, UiAction::CheckGithubUpdate, area));
+    }
+    frame.scene.textured.extend(ui.into_scene().textured);
 }
 
 pub fn build_song_select(
@@ -532,6 +777,7 @@ pub fn build_song_select(
     library: &Library,
     selected_pack: usize,
     selected_difficulty: usize,
+    scroll: (Option<usize>, Option<usize>),
     width: f32,
     height: f32,
 ) -> UiFrame {
@@ -556,10 +802,9 @@ pub fn build_song_select(
         24.0,
         assets.active_text,
     );
-    let visible_packs = 5usize;
-    let first_pack = selected_pack
-        .saturating_sub(2)
-        .min(library.packs.len().saturating_sub(visible_packs));
+    let visible_packs = LIST_ROWS;
+    let first_pack = first_row(scroll.0, selected_pack, library.packs.len());
+    draw_scrollbar(&mut ui, 396.0, 116.0, 542.0, first_pack, library.packs.len());
     for visible_index in 0..visible_packs.min(library.packs.len()) {
         let index = first_pack + visible_index;
         let Some(pack) = library.packs.get(index) else {
@@ -640,10 +885,10 @@ pub fn build_song_select(
             assets.active_text,
         );
 
-        let visible_difficulties = 5usize;
-        let first_difficulty = selected_difficulty
-            .saturating_sub(2)
-            .min(pack.difficulties.len().saturating_sub(visible_difficulties));
+        let visible_difficulties = LIST_ROWS;
+        let total = pack.difficulties.len();
+        let first_difficulty = first_row(scroll.1, selected_difficulty, total);
+        draw_scrollbar(&mut ui, 1333.0, 178.0, 175.0, first_difficulty, total);
         for visible_index in 0..visible_difficulties.min(pack.difficulties.len()) {
             let index = first_difficulty + visible_index;
             let Some(difficulty) = pack.difficulties.get(index) else {
@@ -657,20 +902,27 @@ pub fn build_song_select(
                 [0.72, 0.72, 0.76, 0.85]
             };
             draw_panel_background(&mut ui, assets, 976.0, y, 352.0, 31.0, tint, selected);
-            let version = truncate_text(&difficulty.version, 30);
+            let version = truncate_text(&difficulty.version, 24);
             draw_text(
                 &mut ui,
                 assets,
                 &version,
                 988.0,
                 y + 5.0,
-                fit_text_size(assets, &version, 232.0, 20.0).min(16.0),
+                fit_text_size(assets, &version, 180.0, 20.0).min(16.0),
                 if selected {
                     assets.active_text
                 } else {
                     assets.inactive_text
                 },
             );
+            if let Some(stars) = difficulty.stars {
+                draw_star_chip(&mut ui, assets, stars, 1174.0, y + 5.0);
+            } else {
+                // Unknown is not zero stars. The rating is filled on first play.
+                ui.rect(1174.0, y + 5.0, 52.0, 21.0, [0.25, 0.28, 0.32, 1.0]);
+                draw_text(&mut ui, assets, "SR --", 1178.0, y + 8.0, 12.0, [1.0; 4]);
+            }
             let od_label = format!("OD {:.1}", difficulty.overall_difficulty);
             draw_text(
                 &mut ui,
@@ -825,6 +1077,97 @@ pub fn build_song_select(
     }
 }
 
+pub fn build_library_settings(
+    assets: &UiAssets,
+    songs: Option<&Path>,
+    status: &str,
+    progress: Option<&crate::library_source::ScanProgress>,
+    replay_storage_available: bool,
+    width: f32,
+    height: f32,
+) -> UiFrame {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.72]);
+    draw_text_centered(&mut ui, assets, "BEATMAP LIBRARY", 683.0, 30.0, 48.0, assets.active_text);
+    let path = songs.map(display_source_path).unwrap_or_else(|| "Not connected".into());
+    let storage = if replay_storage_available {
+        "Replays: OZtap DATA/Profiles beside oztapm.exe. Keep that folder AND secret.bin."
+    } else {
+        "Replay saving unavailable. Move OZtapM to a writable folder, then restart."
+    };
+    for (line, y) in [
+        ("Link osu!stable's Songs folder (or its install folder). Only native mania charts appear.", 130.0),
+        ("No song, audio or background copies. The selected folder is read-only to OZtapM.", 174.0),
+        ("osu!lazer's managed storage is not a Songs folder; export maps to use those.", 218.0),
+        (path.as_str(), 264.0),
+        (status, 466.0),
+        ("Same chart content = same ID, even after moving, renaming or re-downloading.", 510.0),
+        ("Revised charts stay separate. No website connection or osu! account is required.", 550.0),
+        (storage, 590.0),
+    ] {
+        draw_text_centered(&mut ui, assets, &truncate_text(line, 108), 683.0, y, 22.0, assets.active_text);
+    }
+    if let Some(progress) = progress {
+        draw_text_centered(&mut ui, assets, &progress.headline(), 683.0, 298.0, 20.0, assets.active_text);
+        ui.rect(133.0, 332.0, 1100.0, 12.0, [0.12, 0.14, 0.18, 0.95]);
+        let color = if progress.phase == crate::library_source::ScanPhase::Failed {
+            [0.85, 0.27, 0.22, 1.0]
+        } else { [0.30, 0.80, 0.62, 1.0] };
+        if let Some(fraction) = progress.fraction() {
+            ui.rect(133.0, 332.0, 1100.0 * fraction, 12.0, color);
+        } else {
+            // An activity indicator, not a fake percentage, during discovery.
+            let offset = (progress.elapsed().as_secs_f32() * 220.0) % 900.0;
+            ui.rect(133.0 + offset, 332.0, 200.0, 12.0, color);
+        }
+        draw_text_centered(&mut ui, assets, &truncate_text(&progress.detail(), 126),
+            683.0, 352.0, 17.0, assets.active_text);
+    } else {
+        draw_text_centered(&mut ui, assets, "Maps are linked, never transferred. They appear in SONG SELECT.",
+            683.0, 316.0, 21.0, assets.active_text);
+    }
+    let mut hotspots = Vec::new();
+    for (action, label, x, w) in [
+        (UiAction::ChooseSongsFolder, "CHOOSE FOLDER", 120.0, 390.0),
+        (UiAction::RescanSongs, "RESCAN", 550.0, 280.0),
+        (UiAction::DisconnectSongs, "DISCONNECT", 870.0, 360.0),
+    ] {
+        let area = (x, 380.0, w, 64.0);
+        let running = progress.is_some_and(|p| p.running());
+        let label = if action == UiAction::RescanSongs && running { "SCANNING..." } else { label };
+        draw_menu_button(&mut ui, assets, area.0, area.1, area.2, area.3, label, false);
+        if (action == UiAction::ChooseSongsFolder || songs.is_some())
+            && !(action == UiAction::RescanSongs && running) {
+            hotspots.push(hotspot(&ui, action, area));
+        }
+    }
+    let browse = (233.0, 672.0, 400.0, 64.0);
+    draw_menu_button(&mut ui, assets, browse.0, browse.1, browse.2, browse.3, "SONG SELECT", false);
+    hotspots.push(hotspot(&ui, UiAction::PlayGame, browse));
+    let back = (733.0, 672.0, 400.0, 64.0);
+    draw_menu_button(&mut ui, assets, back.0, back.1, back.2, back.3, "BACK", false);
+    hotspots.push(hotspot(&ui, UiAction::LibraryBack, back));
+    UiFrame { scene: ui.into_scene(), hotspots }
+}
+
+fn display_source_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") }
+    else { text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned() }
+}
+
+#[cfg(test)]
+mod source_path_tests {
+    use super::*;
+    #[test]
+    fn hide_windows_verbatim_prefix_for_display_only() {
+        assert_eq!(display_source_path(Path::new(r"\\?\C:\osu!\Songs")), r"C:\osu!\Songs");
+        assert_eq!(display_source_path(Path::new(r"\\?\UNC\server\share\Songs")), r"\\server\share\Songs");
+        assert_eq!(display_source_path(Path::new(r"C:\osu!\Songs")), r"C:\osu!\Songs");
+    }
+}
+
 pub fn build_settings(
     assets: &UiAssets,
     settings: &Settings,
@@ -868,7 +1211,7 @@ pub fn build_settings(
     // Key binds.
     draw_label(&mut ui, assets, "KEY BINDS", row_y[1]);
     let key_binds = (560.0, row_y[1], 372.0, 64.0);
-    draw_menu_button(
+    draw_accent_button(
         &mut ui,
         assets,
         key_binds.0,
@@ -941,7 +1284,7 @@ pub fn build_settings(
     // Display mode.
     draw_label(&mut ui, assets, "DISPLAY", row_y[6]);
     let display = (560.0, row_y[6], 372.0, 64.0);
-    draw_menu_button(
+    draw_accent_button(
         &mut ui,
         assets,
         display.0,
@@ -957,7 +1300,22 @@ pub fn build_settings(
     );
     hotspots.push(hotspot(&ui, UiAction::ToggleFullscreen, display));
 
-    let back = (483.0, 592.0, 400.0, 68.0);
+    // Menu wallpaper: the skin's own, or any picture from the PC.
+    let custom = settings.wallpaper.is_some();
+    draw_label(&mut ui, assets, "WALLPAPER", 552.0);
+    let choose = (560.0, 552.0, 372.0, 64.0);
+    let choose_label = if custom { "CUSTOM - CHANGE" } else { "CHOOSE FROM PC" };
+    draw_accent_button(&mut ui, assets, choose.0, choose.1, choose.2, choose.3, choose_label, custom);
+    hotspots.push(hotspot(&ui, UiAction::ChooseWallpaper, choose));
+    let reset = (944.0, 552.0, 220.0, 64.0);
+    draw_accent_button(&mut ui, assets, reset.0, reset.1, reset.2, reset.3, "DEFAULT", !custom);
+    hotspots.push(hotspot(&ui, UiAction::DefaultWallpaper, reset));
+
+    let library = (20.0, 632.0, 400.0, 64.0);
+    draw_accent_button(&mut ui, assets, library.0, library.1, library.2, library.3, "BEATMAP LIBRARY", false);
+    hotspots.push(hotspot(&ui, UiAction::OpenLibrary, library));
+
+    let back = (483.0, 632.0, 400.0, 68.0);
     draw_menu_button(
         &mut ui,
         assets,
@@ -969,6 +1327,14 @@ pub fn build_settings(
         false,
     );
     hotspots.push(hotspot(&ui, UiAction::SettingsBack, back));
+
+    let direction = (964.0, 632.0, 382.0, 64.0);
+    draw_accent_button(
+        &mut ui, assets, direction.0, direction.1, direction.2, direction.3,
+        if settings.upscroll { "UPSCROLL: ON" } else { "UPSCROLL: OFF" },
+        settings.upscroll,
+    );
+    hotspots.push(hotspot(&ui, UiAction::ToggleUpscroll, direction));
 
     draw_text_centered(
         &mut ui,
@@ -1073,7 +1439,7 @@ pub fn build_mode_select(
 
     for (label, x, action) in [("-.05", 440.0, UiAction::RateFineDown), ("+.05", 952.0, UiAction::RateFineUp)] {
         let rect = (x, 350.0, 100.0, 64.0);
-        draw_menu_button(&mut ui, assets, rect.0, rect.1, rect.2, rect.3, label, false);
+        draw_accent_button(&mut ui, assets, rect.0, rect.1, rect.2, rect.3, label, false);
         hotspots.push(hotspot(&ui, action, rect));
     }
 
@@ -1178,7 +1544,7 @@ pub fn build_keybinds(
         let x = 241.0 + column as f32 * 228.0;
         let rect = (x, 155.0, 200.0, 84.0);
         let selected = capturing == Some((0, column));
-        draw_menu_button(
+        draw_accent_button(
             &mut ui,
             assets,
             rect.0,
@@ -1197,7 +1563,7 @@ pub fn build_keybinds(
         let x = 139.0 + column as f32 * 158.0;
         let rect = (x, 325.0, 140.0, 84.0);
         let selected = capturing == Some((1, column));
-        draw_menu_button(
+        draw_accent_button(
             &mut ui,
             assets,
             rect.0,
@@ -1236,7 +1602,7 @@ pub fn build_keybinds(
     );
 
     let reset = (300.0, 560.0, 350.0, 72.0);
-    draw_menu_button(
+    draw_accent_button(
         &mut ui,
         assets,
         reset.0,
@@ -1347,6 +1713,7 @@ pub fn build_skin_prompt(
 pub fn build_pause(
     assets: &UiAssets,
     brightness: f64,
+    volume: f64,
     width: f32,
     height: f32,
 ) -> UiFrame {
@@ -1415,36 +1782,18 @@ pub fn build_pause(
         hotspots.push(hotspot(&ui, action, area));
     }
 
-    // Background brightness lives in the bottom-right corner so it is
+    // Volume and brightness sit in the bottom-right corner so they are
     // available without turning the pause menu into another full-size page.
-    ui.rect(1030.0, 680.0, 310.0, 70.0, [0.0, 0.0, 0.0, 0.72]);
-    draw_text(
+    draw_slider(&mut ui, assets, &mut hotspots, 710.0, "VOLUME", volume, UiAction::VolumeSet);
+    draw_slider(
         &mut ui,
         assets,
+        &mut hotspots,
+        1030.0,
         "BRIGHTNESS",
-        1042.0,
-        686.0,
-        15.0,
-        [0.82, 0.86, 0.94, 1.0],
+        brightness,
+        UiAction::BrightnessSet,
     );
-    draw_text_centered(
-        &mut ui,
-        assets,
-        &format!("{:.0}%", brightness * 100.0),
-        1247.0,
-        686.0,
-        18.0,
-        [1.0; 4],
-    );
-    // Click or drag along the track.
-    let filled = 260.0 * brightness.clamp(0.0, 1.0) as f32;
-    ui.rect(1050.0, 726.0, 260.0, 6.0, [1.0, 1.0, 1.0, 0.25]);
-    ui.rect(1050.0, 726.0, filled, 6.0, [1.0, 0.4, 0.65, 1.0]);
-    ui.rect(1044.0 + filled, 716.0, 12.0, 26.0, [1.0; 4]);
-    for step in 0..=20u8 {
-        let area = (1050.0 + 13.0 * f32::from(step) - 6.5, 712.0, 13.0, 36.0);
-        hotspots.push(hotspot(&ui, UiAction::BrightnessSet(step), area));
-    }
 
     UiFrame {
         scene: ui.into_scene(),
@@ -1616,6 +1965,533 @@ pub fn build_gameplay_background(
     ui.into_scene()
 }
 
+fn draw_slider(
+    ui: &mut Ui,
+    assets: &UiAssets,
+    hotspots: &mut Vec<Hotspot>,
+    x: f32,
+    label: &str,
+    value: f64,
+    action: fn(u8) -> UiAction,
+) {
+    ui.rect(x, 680.0, 310.0, 70.0, [0.0, 0.0, 0.0, 0.72]);
+    draw_text(ui, assets, label, x + 12.0, 686.0, 15.0, [0.82, 0.86, 0.94, 1.0]);
+    let percent = format!("{:.0}%", value * 100.0);
+    draw_text_centered(ui, assets, &percent, x + 217.0, 686.0, 18.0, [1.0; 4]);
+    // Click or drag along the track.
+    let filled = 260.0 * value.clamp(0.0, 1.0) as f32;
+    ui.rect(x + 20.0, 726.0, 260.0, 6.0, [1.0, 1.0, 1.0, 0.25]);
+    ui.rect(x + 20.0, 726.0, filled, 6.0, [1.0, 0.4, 0.65, 1.0]);
+    ui.rect(x + 14.0 + filled, 716.0, 12.0, 26.0, [1.0; 4]);
+    for step in 0..=100u8 {
+        let area = (x + 20.0 + 2.6 * f32::from(step) - 1.3, 712.0, 2.6, 36.0);
+        hotspots.push(hotspot(ui, action(step), area));
+    }
+}
+
+/// The logo alone, for the idle screensaver.
+pub fn build_bouncing_logo(
+    assets: &UiAssets,
+    saver: &mut Screensaver,
+    width: f32,
+    height: f32,
+) -> Scene {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let logo_width = LOGO_HEIGHT * assets.logo.width / assets.logo.height;
+    saver.update(BASE_WIDTH - logo_width, BASE_HEIGHT - LOGO_HEIGHT);
+    ui.image_rect(&assets.logo, saver.x, saver.y, logo_width, LOGO_HEIGHT, saver.colour());
+    ui.into_scene()
+}
+
+fn draw_avatar(
+    ui: &mut Ui,
+    assets: &UiAssets,
+    profiles: &Profiles,
+    index: usize,
+    x: f32,
+    y: f32,
+    size: f32,
+) {
+    if let Some(Some(image)) = assets.avatars.get(index) {
+        ui.image_rect(image, x, y, size, size, [1.0; 4]);
+        return;
+    }
+    // No picture yet: the initial on a coloured square.
+    ui.rect(x, y, size, size, [0.35, 0.45, 0.75, 0.95]);
+    let initial: String = profiles.list[index]
+        .name
+        .chars()
+        .take(1)
+        .collect::<String>()
+        .to_uppercase();
+    draw_text_centered(ui, assets, &initial, x + size * 0.5, y + size * 0.2, size * 0.5, [1.0; 4]);
+}
+
+/// The account chip in the very top-right corner.
+pub fn add_profile_chip(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    profiles: &Profiles,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let area = (1112.0, 10.0, 244.0, 56.0);
+    ui.rect(area.0, area.1, area.2, area.3, [0.0, 0.0, 0.0, 0.65]);
+    draw_avatar(&mut ui, assets, profiles, profiles.active, 1118.0, 14.0, 48.0);
+    let name = clean_text(&profiles.current().name, 16);
+    let size = fit_text_size(assets, &name, 178.0, 30.0).min(20.0);
+    draw_text(&mut ui, assets, &name, 1176.0, 26.0, size, [1.0; 4]);
+    frame.hotspots.push(hotspot(&ui, UiAction::OpenProfiles, area));
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+/// Main-menu-only account layout from the reference. Keep song select's compact
+/// top-right chip unchanged. Called each frame so the clock never needs an atlas
+/// rebuild, disk access, timer worker or saved-profile mutation to keep ticking.
+pub fn add_main_menu_profile(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    profiles: &Profiles,
+    width: f32,
+    height: f32,
+) {
+    draw_main_menu_profile(frame, assets, profiles, &local_clock_label(), width, height);
+}
+
+fn draw_main_menu_profile(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    profiles: &Profiles,
+    clock: &str,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let area = (40.0, 30.0, 360.0, 100.0);
+    ui.rect(area.0, area.1, area.2, area.3, [0.0, 0.0, 0.0, 0.65]);
+    draw_avatar(&mut ui, assets, profiles, profiles.active, 48.0, 38.0, 84.0);
+    let name = clean_text(&profiles.current().name, 24);
+    let size = fit_text_size(assets, &name, 242.0, 32.0).min(26.0);
+    draw_text(&mut ui, assets, &name, 146.0, 44.0, size, [1.0; 4]);
+    draw_text(&mut ui, assets, clock, 146.0, 88.0, 20.0, assets.active_text);
+    // Avatar, name and clock all keep the existing profile-switch action.
+    frame.hotspots.push(hotspot(&ui, UiAction::OpenProfiles, area));
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+fn format_local_clock(hour: u16, minute: u16, second: u16) -> String {
+    format!("LOCAL {hour:02}:{minute:02}:{second:02}")
+}
+
+#[cfg(windows)]
+fn local_clock_label() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    // Foundation is already enabled. Declare just this kernel32 API rather than
+    // changing Cargo dependencies/features for a Rust-only pending update.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(time: *mut SYSTEMTIME);
+    }
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: GetLocalTime writes one SYSTEMTIME to this valid aligned pointer;
+    // it retains no reference. Windows applies the configured time zone/DST.
+    unsafe { GetLocalTime(&mut time); }
+    format_local_clock(time.wHour, time.wMinute, time.wSecond)
+}
+
+#[cfg(not(windows))]
+fn local_clock_label() -> String {
+    // Do not silently label UTC as local time on non-Windows builds.
+    "LOCAL --:--:--".into()
+}
+
+pub const RECORD_ROWS: usize = 7;
+
+/// The translucent play history in the middle of song select.
+pub fn add_record_history(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    profiles: &Profiles,
+    records: &[(usize, Record)],
+    scroll: usize,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.rect(428.0, 150.0, 510.0, 520.0, [0.0, 0.0, 0.0, 0.38]);
+    let title = format!("YOUR PLAYS  ({})", records.len());
+    draw_text(&mut ui, assets, &title, 444.0, 162.0, 22.0, assets.active_text);
+    if records.is_empty() {
+        draw_text_centered(&mut ui, assets, "NO PLAYS ON THIS MAP YET", 683.0, 390.0, 18.0, [0.75, 0.78, 0.84, 1.0]);
+    }
+    for (row, (index, (owner, record))) in
+        records.iter().enumerate().skip(scroll).take(RECORD_ROWS).enumerate()
+    {
+        let area = (440.0, 200.0 + row as f32 * 66.0, 486.0, 60.0);
+        ui.rect(area.0, area.1, area.2, area.3, [1.0, 1.0, 1.0, 0.12]);
+        draw_avatar(&mut ui, assets, profiles, *owner, area.0 + 6.0, area.1 + 6.0, 48.0);
+        let name = clean_text(&profiles.list[*owner].name, 16);
+        draw_text(&mut ui, assets, &name, 502.0, area.1 + 8.0, 18.0, [1.0; 4]);
+        let mut date = date_label(record.time);
+        if !record.mods.is_empty() {
+            date.push_str("  ");
+            date.push_str(&record.mods);
+        }
+        if record.failed {
+            date.push_str("  FAILED");
+        }
+        draw_text(&mut ui, assets, &date, 502.0, area.1 + 34.0, 14.0, [0.72, 0.76, 0.84, 1.0]);
+        let score = format!("{:07}", record.score);
+        draw_text(&mut ui, assets, &score, 718.0, area.1 + 8.0, 20.0, [1.0; 4]);
+        let detail = format!("{:.2}%  {}X", record.accuracy * 100.0, record.combo);
+        draw_text(&mut ui, assets, &detail, 718.0, area.1 + 36.0, 13.0, [0.8, 0.84, 0.92, 1.0]);
+        draw_text_centered(&mut ui, assets, &record.rank, 894.0, area.1 + 12.0, 30.0, [1.0, 0.82, 0.3, 1.0]);
+        frame.hotspots.push(hotspot(&ui, UiAction::ViewRecord(index), area));
+    }
+    if records.len() > RECORD_ROWS {
+        draw_text(&mut ui, assets, "SCROLL FOR MORE", 444.0, 672.0, 12.0, [0.75, 0.78, 0.84, 1.0]);
+    }
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+pub fn build_profiles(
+    assets: &UiAssets,
+    profiles: &Profiles,
+    typing: Option<&str>,
+    width: f32,
+    height: f32,
+) -> UiFrame {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.image_rect(&assets.background, 0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [1.0; 4]);
+    ui.rect(0.0, 0.0, BASE_WIDTH, BASE_HEIGHT, [0.0, 0.0, 0.0, 0.66]);
+    draw_text_centered(&mut ui, assets, "LOCAL ACCOUNTS", 683.0, 28.0, 44.0, assets.active_text);
+    let mut hotspots = Vec::new();
+    for (index, profile) in profiles.list.iter().enumerate() {
+        let area = (433.0, 110.0 + index as f32 * 70.0, 500.0, 62.0);
+        let selected = index == profiles.active;
+        let alpha = if selected { 0.32 } else { 0.1 };
+        ui.rect(area.0, area.1, area.2, area.3, [0.6, 0.8, 1.0, alpha]);
+        draw_avatar(&mut ui, assets, profiles, index, 440.0, area.1 + 5.0, 52.0);
+        let label = format!("{}   -   {} PLAYS", clean_text(&profile.name, 16), profile.records.len());
+        draw_text(&mut ui, assets, &label, 506.0, area.1 + 20.0, 20.0, [1.0; 4]);
+        hotspots.push(hotspot(&ui, UiAction::SelectProfile(index), area));
+    }
+    if let Some(name) = typing {
+        ui.rect(433.0, 540.0, 500.0, 62.0, [0.0, 0.0, 0.0, 0.85]);
+        let text = format!("NAME: {name}_");
+        draw_text_centered(&mut ui, assets, &text, 683.0, 556.0, 24.0, [1.0; 4]);
+        draw_text_centered(&mut ui, assets, "ENTER TO SAVE   -   ESC TO CANCEL", 683.0, 610.0, 15.0, [0.75, 0.78, 0.84, 1.0]);
+    }
+    let buttons = [
+        (UiAction::NewProfile, "NEW ACCOUNT", 190.0),
+        (UiAction::RenameProfile, "RENAME", 443.0),
+        (UiAction::ChangeAvatar, "CHANGE PICTURE", 696.0),
+        (UiAction::ProfilesBack, "BACK", 949.0),
+    ];
+    for (action, label, x) in buttons {
+        let area = (x, 650.0, 230.0, 60.0);
+        draw_menu_button(&mut ui, assets, area.0, area.1, area.2, area.3, label, false);
+        hotspots.push(hotspot(&ui, action, area));
+    }
+    UiFrame {
+        scene: ui.into_scene(),
+        hotspots,
+    }
+}
+
+/// The skin picker on the right of the settings screen.
+pub fn add_skin_picker(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    current: &str,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    draw_text_centered(&mut ui, assets, "SKIN", 1155.0, 100.0, 24.0, assets.active_text);
+    let name = clean_text(current, 28);
+    ui.rect(964.0, 222.0, 382.0, 52.0, [0.0, 0.0, 0.0, 0.6]);
+    let size = fit_text_size(assets, &name, 362.0, 30.0).min(20.0);
+    draw_text_centered(&mut ui, assets, &name, 1155.0, 236.0, size, [1.0; 4]);
+    for (action, label, x) in [(UiAction::SkinPrev, "<", 1050.0), (UiAction::SkinNext, ">", 1188.0)] {
+        let area = (x, 146.0, 72.0, 64.0);
+        draw_accent_button(&mut ui, assets, area.0, area.1, area.2, area.3, label, false);
+        frame.hotspots.push(hotspot(&ui, action, area));
+    }
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+/// Music and menu-sound levels, and the two volume keys, under the skin picker.
+pub fn add_volume_controls(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    settings: &Settings,
+    capturing: Option<bool>,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let rows = [
+        ("MUSIC VOLUME", settings.volume, UiAction::MusicDown, UiAction::MusicUp, 290.0),
+        ("MENU SOUNDS + THEME", settings.effects_volume, UiAction::EffectsDown, UiAction::EffectsUp, 370.0),
+    ];
+    for (title, value, down, up, y) in rows {
+        draw_text_centered(&mut ui, assets, title, 1155.0, y, 18.0, assets.active_text);
+        ui.rect(1038.0, y + 24.0, 234.0, 46.0, [0.0, 0.0, 0.0, 0.6]);
+        let percent = format!("{:.0}%", value * 100.0);
+        draw_text_centered(&mut ui, assets, &percent, 1155.0, y + 36.0, 20.0, [1.0; 4]);
+        for (action, label, x) in [(down, "<", 964.0), (up, ">", 1282.0)] {
+            let area = (x, y + 24.0, 64.0, 46.0);
+            draw_accent_button(&mut ui, assets, area.0, area.1, area.2, area.3, label, false);
+            frame.hotspots.push(hotspot(&ui, action, area));
+        }
+    }
+    draw_text_centered(&mut ui, assets, "MUSIC VOLUME KEYS", 1155.0, 450.0, 18.0, assets.active_text);
+    let keys = [
+        (true, "UP", settings.volume_up_key, UiAction::BindVolumeUp, 964.0),
+        (false, "DOWN", settings.volume_down_key, UiAction::BindVolumeDown, 1160.0),
+    ];
+    for (up, name, key, action, x) in keys {
+        let waiting = capturing == Some(up);
+        let label = if waiting {
+            "PRESS A KEY".to_owned()
+        } else {
+            let shown = match key {
+                winit::keyboard::KeyCode::Equal => "+".to_owned(),
+                other => crate::key_code_label(other),
+            };
+            format!("{name}: {shown}")
+        };
+        let area = (x, 476.0, 186.0, 52.0);
+        draw_accent_button(&mut ui, assets, area.0, area.1, area.2, area.3, &label, waiting);
+        frame.hotspots.push(hotspot(&ui, action, area));
+    }
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+/// The F3 input test panel in the top-left corner.
+pub fn build_input_test(assets: &UiAssets, lines: &[String], width: f32, height: f32) -> Scene {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.rect(8.0, 8.0, 420.0, 16.0 + 26.0 * lines.len() as f32, [0.0, 0.0, 0.0, 0.85]);
+    for (row, line) in lines.iter().enumerate() {
+        draw_text(&mut ui, assets, line, 20.0, 16.0 + 26.0 * row as f32, 18.0, [1.0; 4]);
+    }
+    ui.into_scene()
+}
+
+/// A short note at the top of a menu after the volume keys are pressed.
+pub fn build_volume_toast(assets: &UiAssets, volume: f64, width: f32, height: f32) -> Scene {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.rect(24.0, 708.0, 240.0, 46.0, [0.0, 0.0, 0.0, 0.85]);
+    let text = format!("MUSIC  {:.0}%", volume * 100.0);
+    draw_text_centered(&mut ui, assets, &text, 144.0, 719.0, 22.0, [1.0; 4]);
+    ui.into_scene()
+}
+
+/// Difficulty colour: green, blue, orange, red, purple, then near-black purple.
+fn star_colour(stars: f64) -> [f32; 4] {
+    const STOPS: [(f32, [f32; 3]); 10] = [
+        (0.0, [0.55, 0.80, 0.55]),
+        (1.0, [0.22, 0.66, 0.26]),
+        (2.0, [0.18, 0.62, 0.30]),
+        (3.0, [0.13, 0.45, 0.90]),
+        (3.8, [0.12, 0.40, 0.85]),
+        (4.0, [0.95, 0.52, 0.08]),
+        (4.5, [0.92, 0.46, 0.06]),
+        (5.5, [0.85, 0.18, 0.28]),
+        (7.0, [0.55, 0.18, 0.72]),
+        (10.0, [0.16, 0.03, 0.27]),
+    ];
+    let stars = stars as f32;
+    let mut colour = STOPS[STOPS.len() - 1].1;
+    for pair in STOPS.windows(2) {
+        let ((low, from), (high, to)) = (pair[0], pair[1]);
+        if stars <= high {
+            let t = ((stars - low) / (high - low)).clamp(0.0, 1.0);
+            colour = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
+            break;
+        }
+    }
+    [colour[0], colour[1], colour[2], 1.0]
+}
+
+/// A small coloured tag with a star and the rating.
+fn draw_star_chip(ui: &mut Ui, assets: &UiAssets, stars: f64, x: f32, y: f32) {
+    ui.rect(x, y, 52.0, 21.0, star_colour(stars));
+    // A five-pointed star filled with thin rows (the font has no star glyph).
+    let (cx, cy) = (x + 10.0, y + 11.0);
+    let points: [(f32, f32); 10] = std::array::from_fn(|i| {
+        let angle = i as f32 * std::f32::consts::PI / 5.0;
+        let radius = if i % 2 == 0 { 7.5 } else { 3.2 };
+        (cx + radius * angle.sin(), cy - radius * angle.cos())
+    });
+    for row in 0..30 {
+        let line = cy - 7.5 + row as f32 * 0.5 + 0.25;
+        let mut crossings: Vec<f32> = (0..10)
+            .filter_map(|i| {
+                let (ax, ay) = points[i];
+                let (bx, by) = points[(i + 1) % 10];
+                ((ay <= line) != (by <= line))
+                    .then(|| ax + (line - ay) / (by - ay) * (bx - ax))
+            })
+            .collect();
+        crossings.sort_by(f32::total_cmp);
+        for span in crossings.chunks_exact(2) {
+            ui.rect(span[0], line - 0.25, span[1] - span[0], 0.5, [1.0; 4]);
+        }
+    }
+    let label = format!("{stars:.1}");
+    draw_text(ui, assets, &label, x + 21.0, y + 3.0, 13.0, [1.0; 4]);
+}
+
+/// The judgement strictness button on the mode screen.
+pub fn add_judgement_button(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    judgement: u8,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    draw_label(&mut ui, assets, "JUDGEMENT", 490.0);
+    let area = (560.0, 490.0, 372.0, 64.0);
+    let label = ["NORMAL (LAZER)", "HARD ROCK", "STRICT"][usize::from(judgement.min(2))];
+    draw_accent_button(&mut ui, assets, area.0, area.1, area.2, area.3, label, judgement > 0);
+    let note = [
+        "SAME TIMING AS OSU!LAZER",
+        "WINDOWS 1.4X TIGHTER, LIKE LAZER HARD ROCK",
+        "HARD ROCK, AND LONG NOTE RELEASES ARE JUDGED AS TIGHTLY AS PRESSES",
+    ][usize::from(judgement.min(2))];
+    draw_text_centered(&mut ui, assets, note, 683.0, 566.0, 14.0, [0.78, 0.82, 0.90, 1.0]);
+    frame.hotspots.push(hotspot(&ui, UiAction::CycleJudgement, area));
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+pub const VERSION: &str = "1.0 ALPHA";
+pub const LIST_ROWS: usize = 5;
+
+/// The first visible row of a list: where it was scrolled to, else around the
+/// selected entry.
+pub fn first_row(scroll: Option<usize>, selected: usize, total: usize) -> usize {
+    scroll
+        .unwrap_or_else(|| selected.saturating_sub(2))
+        .min(total.saturating_sub(LIST_ROWS))
+}
+
+fn draw_scrollbar(ui: &mut Ui, x: f32, y: f32, height: f32, first: usize, total: usize) {
+    if total <= LIST_ROWS {
+        return;
+    }
+    let thumb = height * LIST_ROWS as f32 / total as f32;
+    let top = y + (height - thumb) * first as f32 / (total - LIST_ROWS) as f32;
+    ui.rect(x, y, 4.0, height, [1.0, 1.0, 1.0, 0.18]);
+    ui.rect(x, top, 4.0, thumb, [1.0, 1.0, 1.0, 0.85]);
+}
+
+/// Stretch the button art to any size while its corners keep their shape.
+fn draw_framed(
+    ui: &mut Ui,
+    image: &TexImage,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    tint: [f32; 4],
+) {
+    const SOURCE_EDGE: f32 = 18.0;
+    let edge = SOURCE_EDGE.min(width * 0.4).min(height * 0.4);
+    let [u0, v0, u1, v1] = image.uv;
+    let du = (u1 - u0) * SOURCE_EDGE / image.width;
+    let dv = (v1 - v0) * SOURCE_EDGE / image.height;
+    let columns = [(x, edge, u0, u0 + du), (x + edge, width - 2.0 * edge, u0 + du, u1 - du), (x + width - edge, edge, u1 - du, u1)];
+    let rows = [(y, edge, v0, v0 + dv), (y + edge, height - 2.0 * edge, v0 + dv, v1 - dv), (y + height - edge, edge, v1 - dv, v1)];
+    for (top, tall, va, vb) in rows {
+        for (left, wide, ua, ub) in columns {
+            let piece = TexImage {
+                uv: [ua, va, ub, vb],
+                width: wide,
+                height: tall,
+            };
+            ui.image_rect(&piece, left, top, wide, tall, tint);
+        }
+    }
+}
+
+/// A tag at the bottom of the screen while a replay runs.
+pub fn build_tag(assets: &UiAssets, text: &str, width: f32, height: f32) -> Scene {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    ui.rect(1202.0, 714.0, 150.0, 40.0, [0.0, 0.0, 0.0, 0.8]);
+    draw_text_centered(&mut ui, assets, text, 1277.0, 723.0, 20.0, [1.0, 0.45, 0.65, 1.0]);
+    ui.into_scene()
+}
+
+/// The button on the results screen that plays the replay.
+pub fn build_replay_button(assets: &UiAssets, width: f32, height: f32) -> UiFrame {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let area = (533.0, 690.0, 300.0, 62.0);
+    draw_menu_button(&mut ui, assets, area.0, area.1, area.2, area.3, "WATCH REPLAY", false);
+    let hotspots = vec![hotspot(&ui, UiAction::WatchReplay, area)];
+    UiFrame {
+        scene: ui.into_scene(),
+        hotspots,
+    }
+}
+
+/// Three dots in the bottom-right corner that open the pause details.
+pub fn add_pause_info(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    pauses: Option<(u32, f64)>,
+    open: bool,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let area = (1292.0, 722.0, 64.0, 36.0);
+    ui.rect(area.0, area.1, area.2, area.3, [0.0, 0.0, 0.0, 0.75]);
+    // A paused play gets amber dots, so it shows without opening them.
+    let colour = match pauses {
+        Some((count, _)) if count > 0 => [1.0, 0.75, 0.2, 1.0],
+        _ => [1.0; 4],
+    };
+    for dot in 0..3 {
+        ui.rect(1306.0 + dot as f32 * 15.0, 737.0, 6.0, 6.0, colour);
+    }
+    frame.hotspots.push(hotspot(&ui, UiAction::PauseInfo, area));
+    if open {
+        let text = match pauses {
+            None => "PAUSES WERE NOT RECORDED FOR THIS PLAY".to_owned(),
+            Some((0, _)) => "NO PAUSES".to_owned(),
+            Some((count, seconds)) => {
+                let total = seconds.round() as u64;
+                let times = if count == 1 { "TIME" } else { "TIMES" };
+                format!("PAUSED {count} {times}  -  {}:{:02} IN TOTAL", total / 60, total % 60)
+            }
+        };
+        ui.rect(926.0, 672.0, 430.0, 42.0, [0.0, 0.0, 0.0, 0.9]);
+        let size = fit_text_size(assets, &text, 410.0, 24.0).min(18.0);
+        draw_text_centered(&mut ui, assets, &text, 1141.0, 682.0, size, [1.0; 4]);
+    }
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
+/// The small skin switcher in the top-right corner of the pause menu.
+pub fn add_pause_skin(
+    frame: &mut UiFrame,
+    assets: &UiAssets,
+    current: &str,
+    width: f32,
+    height: f32,
+) {
+    let mut ui = Ui::new(width, height, BASE_WIDTH, BASE_HEIGHT, Some(assets.white.uv));
+    let area = (1076.0, 12.0, 278.0, 52.0);
+    let label = format!("SKIN: {}  >", clean_text(current, 16));
+    draw_menu_button(&mut ui, assets, area.0, area.1, area.2, area.3, &label, false);
+    frame.hotspots.push(hotspot(&ui, UiAction::SkinNext, area));
+    frame.scene.textured.extend(ui.into_scene().textured);
+}
+
 fn draw_label(ui: &mut Ui, assets: &UiAssets, label: &str, row_y: f32) {
     draw_text(ui, assets, label, 120.0, row_y + 16.0, 24.0, assets.active_text);
 }
@@ -1630,13 +2506,13 @@ fn draw_stepper(
     next: UiAction,
 ) {
     let left = (560.0, row_y, 52.0, 64.0);
-    draw_menu_button(
+    draw_accent_button(
         ui, assets, left.0, left.1, left.2, left.3, "<", false,
     );
     hotspots.push(hotspot(ui, previous, left));
 
     let value_rect = (620.0, row_y, 250.0, 64.0);
-    draw_panel_background(ui, assets, value_rect.0, value_rect.1, value_rect.2, value_rect.3, [0.7, 0.7, 0.74, 0.85], false);
+    ui.rect(value_rect.0, value_rect.1, value_rect.2, value_rect.3, [0.02, 0.04, 0.08, 0.85]);
     let size = fit_text_size(assets, value, value_rect.2 - 24.0, value_rect.3 - 18.0).min(26.0);
     let line_height = assets.font.line_height * size / assets.font.em;
     draw_text_centered(
@@ -1650,10 +2526,21 @@ fn draw_stepper(
     );
 
     let right = (880.0, row_y, 52.0, 64.0);
-    draw_menu_button(
+    draw_accent_button(
         ui, assets, right.0, right.1, right.2, right.3, ">", false,
     );
     hotspots.push(hotspot(ui, next, right));
+}
+
+/// The simpler supplied blue artwork is for dense secondary/advanced controls.
+/// Primary navigation and actions retain the original, more detailed artwork.
+fn draw_accent_button(
+    ui: &mut Ui, assets: &UiAssets, x: f32, y: f32, width: f32, height: f32,
+    label: &str, selected: bool,
+) {
+    let tint = if selected { [1.0; 4] } else { [0.86, 0.90, 1.0, 1.0] };
+    draw_framed(ui, &assets.accent_button, x, y, width, height, tint);
+    draw_button_label(ui, assets, x, y, width, height, label);
 }
 
 fn draw_menu_button(
@@ -1667,15 +2554,20 @@ fn draw_menu_button(
     selected: bool,
 ) {
     let tint = if selected {
-        [0.68, 0.86, 1.0, 1.0]
+        [1.0, 1.0, 1.0, 1.0]
     } else {
-        [0.85, 0.85, 0.88, 1.0]
+        [0.78, 0.78, 0.82, 1.0]
     };
     if let Some(button) = &assets.menu_button {
-        ui.image_rect(button, x, y, width, height, tint);
+        draw_framed(ui, button, x, y, width, height, tint);
     } else {
         ui.rect(x, y, width, height, [0.14, 0.14, 0.18, 0.95]);
     }
+    draw_button_label(ui, assets, x, y, width, height, label);
+}
+
+fn draw_button_label(ui: &mut Ui, assets: &UiAssets, x: f32, y: f32,
+    width: f32, height: f32, label: &str) {
     let size = fit_text_size(assets, label, width - 30.0, height - 20.0).min(34.0);
     let line_height = assets.font.line_height * size / assets.font.em;
     draw_text_centered(
@@ -1700,7 +2592,7 @@ fn draw_panel_background(
     selected: bool,
 ) {
     if let Some(button) = &assets.menu_button {
-        ui.image_rect(button, x, y, width, height, tint);
+        draw_framed(ui, button, x, y, width, height, tint);
     } else {
         ui.rect(x, y, width, height, [0.12, 0.12, 0.16, 0.9]);
     }
@@ -1741,10 +2633,25 @@ fn clean_text(text: &str, max_chars: usize) -> String {
     cleaned
 }
 
+fn supplied_button_image() -> Result<RgbaImage> {
+    let source = image::load_from_memory(button_art::PNG)?.to_rgba8();
+    // ddd.png is 1000x1000 with the art inside a large transparent canvas.
+    // Retain every visible pixel (including antialiased rounded corners), then
+    // fit the crop into a reserved atlas slot. Never trim by RGB/black color.
+    let (mut left, mut top, mut right, mut bottom) = (source.width(), source.height(), 0, 0);
+    for (x, y, pixel) in source.enumerate_pixels() {
+        if pixel[3] != 0 {
+            left = left.min(x); top = top.min(y);
+            right = right.max(x + 1); bottom = bottom.max(y + 1);
+        }
+    }
+    anyhow::ensure!(right > left && bottom > top, "accent button image is empty");
+    let crop = image::imageops::crop_imm(&source, left, top, right - left, bottom - top).to_image();
+    Ok(fit_ui_box(crop, 320, 126))
+}
+
 fn load_image(path: &Path) -> Result<RgbaImage> {
-    Ok(image::open(path)
-        .with_context(|| format!("open UI image {}", path.display()))?
-        .to_rgba8())
+    crate::content_safety::read_image(path)
 }
 
 fn load_ui_asset(primary: &Path, fallback: Option<&Path>, names: &[&str]) -> Option<RgbaImage> {
@@ -1832,7 +2739,7 @@ impl AtlasBuilder {
 fn load_song_select_colours(folder: &Path) -> ([f32; 4], [f32; 4]) {
     let mut active = [1.0, 1.0, 1.0, 1.0];
     let mut inactive = [0.67, 0.67, 0.67, 1.0];
-    let Ok(text) = fs::read_to_string(folder.join("skin.ini")) else {
+    let Ok(text) = crate::content_safety::read_text(&folder.join("skin.ini")) else {
         return (active, inactive);
     };
     let mut in_colours = false;

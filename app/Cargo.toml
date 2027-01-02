@@ -11,12 +11,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+sha2 = "0.10"
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 oztapm-engine = { path = ".." }
 pollster = "0.3"
-rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "flac"] }
+rfd = "0.15"
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "flac", "wav"] }
 wgpu = "0.20"
 winit = "0.30"
 zip = { version = "2.6", default-features = false, features = ["deflate-flate2", "flate2"] }

@@ -6,7 +6,6 @@
 //! values that affect the playfield (column widths/spacing and hit position).
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -198,8 +197,9 @@ struct AtlasImage {
 
 impl Skin {
     pub fn load(folder: &Path, key_count: usize) -> Result<LoadedSkin> {
+        anyhow::ensure!((1..=18).contains(&key_count), "unsupported key count");
         let ini_path = folder.join("skin.ini");
-        let ini = fs::read_to_string(&ini_path)
+        let ini = crate::content_safety::read_text(&ini_path)
             .with_context(|| format!("read skin configuration {}", ini_path.display()))?;
         let section = find_mania_section(&ini, key_count).ok_or_else(|| {
             anyhow!("skin has no [Mania] section with Keys: {key_count}")
@@ -257,7 +257,7 @@ impl Skin {
         let show_judgement_line = section
             .get("judgementline")
             .map(|value| value == "1")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let keys_under_notes = section
             .get("keysunderNotes")
             .or_else(|| section.get("keysundernotes"))
@@ -500,12 +500,12 @@ impl Skin {
             score_dot: score_dot.map(|index| regions[index]),
             score_percent: score_percent.map(|index| regions[index]),
             score_x: score_x.map(|index| regions[index]),
-            atlas_width: atlas_width as u32,
-            atlas_height: atlas_height as u32,
+            atlas_width,
+            atlas_height,
         };
         let atlas = SkinAtlas {
-            width: atlas_width as u32,
-            height: atlas_height as u32,
+            width: atlas_width,
+            height: atlas_height,
             pixels,
         };
 
@@ -552,6 +552,8 @@ fn load_named_image(
 
     match loaded {
         Ok(image) => {
+            let used: usize = images.iter().map(|image| image.rgba.len()).sum();
+            if used.saturating_add(image.rgba.len()) > 128 * 1024 * 1024 { return None; }
             let index = images.len();
             images.push(image);
             image_cache.insert(cache_key, index);
@@ -587,7 +589,7 @@ fn collect_digit_regions(
 /// `MainHUDComponents.json`. Only the score and accuracy counters are needed
 /// here; combo and judgement use the stable values from `skin.ini`.
 fn load_hud_layout(folder: &Path) -> Option<HudLayout> {
-    let text = fs::read_to_string(folder.join("MainHUDComponents.json")).ok()?;
+    let text = crate::content_safety::read_text(&folder.join("MainHUDComponents.json")).ok()?;
     let root = JsonValue::parse(&text)?;
     let components = root
         .get("DrawableInfo")?
@@ -651,6 +653,8 @@ impl JsonValue {
         let mut parser = JsonParser {
             bytes: input.as_bytes(),
             index: 0,
+            depth: 0,
+            nodes: 0,
         };
         let value = parser.parse_value()?;
         parser.skip_whitespace();
@@ -696,6 +700,8 @@ impl JsonValue {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     index: usize,
+    depth: usize,
+    nodes: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -706,8 +712,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Option<JsonValue> {
+        if self.depth >= 32 || self.nodes >= 100_000 { return None; }
+        self.depth += 1;
+        self.nodes += 1;
         self.skip_whitespace();
-        match self.bytes.get(self.index)? {
+        let value = match self.bytes.get(self.index)? {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
             b'"' => self.parse_string().map(JsonValue::String),
@@ -716,7 +725,9 @@ impl<'a> JsonParser<'a> {
             b'n' => self.parse_literal("null", JsonValue::Null),
             b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
             _ => None,
-        }
+        };
+        self.depth -= 1;
+        value
     }
 
     fn parse_literal(&mut self, literal: &str, value: JsonValue) -> Option<JsonValue> {
@@ -848,6 +859,7 @@ impl<'a> JsonParser<'a> {
             .ok()?
             .parse::<f64>()
             .ok()
+            .filter(|number| number.is_finite())
     }
 }
 
@@ -1005,8 +1017,7 @@ fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
 
     for directory in [folder.to_path_buf(), folder.join("mania")] {
         for file_name in &file_names {
-            let path = directory.join(file_name);
-            if path.is_file() {
+            if let Some(path) = crate::content_safety::image_asset(&directory, file_name) {
                 return Some(path);
             }
         }
@@ -1016,14 +1027,7 @@ fn resolve_image(folder: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn open_image(path: &Path) -> Result<image::RgbaImage> {
-    let reader = image::ImageReader::open(path)
-        .with_context(|| format!("open image {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("detect image format {}", path.display()))?;
-    Ok(reader
-        .decode()
-        .with_context(|| format!("decode image {}", path.display()))?
-        .to_rgba8())
+    crate::content_safety::read_image(path)
 }
 
 fn load_full_png(path: &Path) -> Result<AtlasImage> {
@@ -1075,7 +1079,6 @@ fn load_full_png(path: &Path) -> Result<AtlasImage> {
 /// vertical resolution so it fits in the GPU atlas and stays cheap to sample.
 fn load_hud_png(path: &Path) -> Result<AtlasImage> {
     let image = open_image(path)?;
-    let (source_width, source_height) = image.dimensions();
     let high_resolution = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -1236,6 +1239,13 @@ fn try_pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_excessive_json_nesting_and_nonfinite_numbers() {
+        let nested = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+        assert!(super::JsonValue::parse(&nested).is_none());
+        assert!(super::JsonValue::parse("1e9999").is_none());
+        assert!(super::JsonValue::parse("{\"scale\": [0.5, 1.0]}").is_some());
+    }
     use super::*;
 
     #[test]
@@ -1290,7 +1300,7 @@ mod tests {
         let tail = loaded.skin.columns[0].tail.unwrap();
         assert!((tail.aspect - 1.0 / 128.0).abs() < 1e-6);
         let body = loaded.skin.columns[0].body.unwrap();
-        assert!((body.aspect - 1024.0 / 138.0).abs() < 1e-4);
+        assert!((body.aspect - 2048.0 / 138.0).abs() < 1e-4);
         assert!(
             (body.body_fade_end_v - 300.0 / 40000.0).abs() < 0.001,
             "unexpected LNB fade end: {}",
@@ -1305,6 +1315,8 @@ mod tests {
             .join("skins")
             .join("foxy2920");
         let loaded = Skin::load(&skin_dir, 7).expect("load bundled foxy2920 7K skin");
+        // StageHint: blank means no hit-position art at all.
+        assert!(loaded.skin.stage_hint.is_none());
 
         assert_eq!(loaded.skin.columns.len(), 7);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);

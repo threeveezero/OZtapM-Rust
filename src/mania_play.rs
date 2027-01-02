@@ -199,6 +199,7 @@ pub struct ManiaPlayState {
     objects: Vec<RuntimeObject>,
     column_objects: Vec<Vec<usize>>,
     next_in_column: Vec<Option<usize>>,
+    release_lenience: f64,
 }
 
 impl ManiaPlayState {
@@ -255,6 +256,25 @@ impl ManiaPlayState {
             objects,
             column_objects,
             next_in_column,
+            release_lenience: RELEASE_WINDOW_LENIENCE,
+        }
+    }
+
+    /// Tighten judging before play starts. `multiplier` shrinks every hit
+    /// window (1.4 is lazer's Hard Rock); `release_lenience` widens long note
+    /// releases (lazer uses 1.5, 1.0 is as strict as a press).
+    pub fn set_strictness(&mut self, multiplier: f64, release_lenience: f64) {
+        self.release_lenience = release_lenience;
+        for object in &mut self.objects {
+            match object {
+                RuntimeObject::Note(note) => {
+                    note.hit_windows.set_difficulty_multiplier(multiplier)
+                }
+                RuntimeObject::Hold(hold) => {
+                    hold.head_hit_windows.set_difficulty_multiplier(multiplier);
+                    hold.tail_hit_windows.set_difficulty_multiplier(multiplier);
+                }
+            }
         }
     }
 
@@ -475,6 +495,7 @@ impl ManiaPlayState {
 
         let mut handled = false;
         let mut tail_targets = Vec::new();
+        let lenience = self.release_lenience;
 
         for index in indices {
             let RuntimeObject::Hold(hold) = &mut self.objects[index] else {
@@ -488,7 +509,7 @@ impl ManiaPlayState {
             handled = true;
 
             if !hold.tail.is_judged() {
-                let offset = (time - hold.tail_time) / RELEASE_WINDOW_LENIENCE;
+                let offset = (time - hold.tail_time) / lenience;
 
                 let mut result = hold.tail_hit_windows.result_for(offset);
 
@@ -534,6 +555,7 @@ impl ManiaPlayState {
 
     /// Advance time, applying automatic misses and finalizing holds.
     pub fn update(&mut self, time: f64) {
+        let lenience = self.release_lenience;
         for object in &mut self.objects {
             match object {
                 RuntimeObject::Note(note) => {
@@ -553,7 +575,7 @@ impl ManiaPlayState {
                     if !hold.tail.is_judged()
                         && !hold
                             .tail_hit_windows
-                            .can_be_hit((time - hold.tail_time) / RELEASE_WINDOW_LENIENCE)
+                            .can_be_hit((time - hold.tail_time) / lenience)
                     {
                         hold.tail.miss_if_unjudged(time);
                     }
@@ -737,5 +759,17 @@ OverallDifficulty: 5
         assert_eq!(hold.tail.result, Some(HitResult::Miss));
         assert_eq!(hold.top.result, Some(HitResult::IgnoreMiss));
         assert_eq!(hold.body.result, Some(HitResult::ComboBreak));
+    }
+
+    #[test]
+    fn strict_judging_narrows_the_windows() {
+        let map = "osu file format v14\n\n[General]\nMode: 3\n\n[Difficulty]\nCircleSize:4\nOverallDifficulty:8\n\n[HitObjects]\n64,192,1000,1,0,0:0:0:0:\n";
+        let mut normal = ManiaPlayState::new(convert(map));
+        let mut strict = ManiaPlayState::new(convert(map));
+        strict.set_strictness(1.4, 1.0);
+        normal.press(0, 1035.0);
+        strict.press(0, 1035.0);
+        assert_eq!(normal.result_events()[0].result, HitResult::Great);
+        assert_eq!(strict.result_events()[0].result, HitResult::Good);
     }
 }

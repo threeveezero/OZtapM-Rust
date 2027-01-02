@@ -820,10 +820,10 @@ SliderTickRate:1.2
         assert!(points.difficulty_point_at(2000.0).generate_ticks);
 
         // Mania uses the effect point for scroll speed.
-        assert_eq!(points.effect_point_at(1000.0).kiai_mode, true);
+        assert!(points.effect_point_at(1000.0).kiai_mode);
         assert_eq!(points.effect_point_at(1000.0).scroll_speed, 1.0);
         assert_eq!(points.effect_point_at(2000.0).scroll_speed, 2.0);
-        assert_eq!(points.effect_point_at(1000.0).kiai_mode, true);
+        assert!(points.effect_point_at(1000.0).kiai_mode);
         assert!(!points.effect_point_at(3000.0).kiai_mode);
 
         assert_eq!(points.sample_point_at(1000.0).sample_bank, "soft");

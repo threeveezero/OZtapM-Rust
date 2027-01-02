@@ -75,6 +75,7 @@ pub struct JudgementVisual {
 }
 
 pub struct SceneInput<'a> {
+    pub upscroll: bool,
     pub beatmap: &'a ManiaBeatmap,
     pub runtime_objects: &'a [RuntimeObject],
     pub current_time: f64,
@@ -99,6 +100,59 @@ pub struct Scene {
 }
 
 pub fn build_scene(input: &SceneInput<'_>) -> Scene {
+    build_scene_inner(input, None)
+}
+
+/// Reuse the actual gameplay skin, geometry and scroll-speed conversion, but
+/// derive autoplay visuals directly from time (so backwards seeking is safe).
+/// There is no play state, scoring, HUD or replay writer in this path.
+pub fn build_chart_preview(
+    detail: &crate::song_select::ChartDetail, time: f64, speed: f64,
+    upscroll: bool, skin: &Skin, transport: bool, width: f32, height: f32,
+) -> Scene {
+    let pressed: Vec<_> = detail.visible_notes(time, 0.0).iter()
+        .filter(|note| note.start <= time && note.end + 75.0 >= time)
+        .map(|note| note.column as i32).collect();
+    let input = SceneInput { upscroll, beatmap: &detail.beatmap, runtime_objects: &[],
+        current_time: time, scroll_speed: speed, pressed_columns: &pressed,
+        width: 1024.0, height: 768.0, skin: Some(skin), combo: 0,
+        combo_change_time: None, hold_active: false, judgement: None,
+        score: 0, accuracy: 0.0, progress: 0.0 };
+    let mut scene = build_scene_inner(&input, Some(&detail.prefix_end));
+    let top = if transport { 224.0 } else { 124.0 };
+    let panel_height = 474.0 - top;
+    let scale = (558.0_f32 / 1024.0).min(panel_height / 768.0);
+    let (w, h) = (1024.0 * scale, 768.0 * scale);
+    let (left, top) = (1047.0 - w * 0.5, top + (panel_height - h) * 0.5);
+    let window_scale = (width / 1366.0).min(height / 768.0);
+    let (ox, oy) = ((width - 1366.0 * window_scale) * 0.5, (height - 768.0 * window_scale) * 0.5);
+    let remap = |p: [f32; 2]| [
+        (ox + (left + (p[0] + 1.0) * w * 0.5) * window_scale) / width * 2.0 - 1.0,
+        1.0 - (oy + (top + (1.0 - p[1]) * h * 0.5) * window_scale) / height * 2.0,
+    ];
+    for vertex in &mut scene.colored {
+        vertex.position = remap(vertex.position.map(|v| v.clamp(-1.0, 1.0)));
+    }
+    // Clip sprite quads with UV interpolation, including mirrored upscroll
+    // holds; never let off-screen note art spill into the transport or details.
+    for quad in scene.textured.chunks_exact_mut(6) {
+        let (a, b) = (quad[0], quad[2]);
+        for vertex in quad {
+            for axis in 0..2 {
+                let clipped = vertex.position[axis].clamp(-1.0, 1.0);
+                let span = b.position[axis] - a.position[axis];
+                if span.abs() > f32::EPSILON {
+                    vertex.uv[axis] = a.uv[axis] + (clipped - a.position[axis]) / span * (b.uv[axis] - a.uv[axis]);
+                }
+                vertex.position[axis] = clipped;
+            }
+            vertex.position = remap(vertex.position);
+        }
+    }
+    scene
+}
+
+fn build_scene_inner(input: &SceneInput<'_>, preview_ends: Option<&[f64]>) -> Scene {
     let mut colored = Vec::with_capacity(4096);
     let mut textured = Vec::with_capacity(4096);
 
@@ -189,9 +243,9 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         }
     }
 
-    // Judgement line. A legacy skin can hide it through JudgementLine: 0.
-    // The skin's round receptor ring remains visible at the actual hit target.
-    if input.skin.map_or(true, |skin| skin.show_judgement_line) {
+    // Judgement line and hit position. With a skin loaded, draw only what the
+    // skin provides: a missing or `blank` StageHint draws nothing.
+    if input.skin.is_none_or(|skin| skin.show_judgement_line) {
         push_rect(
             &mut colored,
             stage_left,
@@ -204,23 +258,25 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         );
     }
 
-    // Hit position: the skin's stage hint, or a soft glowing line without one.
-    match input.skin.and_then(|skin| skin.stage_hint) {
-        Some(region) => {
-            let scale = (stage_right - stage_left) / region.logical_width.max(1.0);
-            let half = (region.logical_height * scale * 0.5).min(input.height * 0.04) * 0.55;
-            push_textured_rect_uv(
-                &mut textured,
-                stage_left,
-                hit_y - half,
-                stage_right,
-                hit_y + half,
-                region.uv,
-                [1.0; 4],
-                input.width,
-                input.height,
-            );
+    match input.skin {
+        Some(skin) => {
+            if let Some(region) = skin.stage_hint {
+                let scale = (stage_right - stage_left) / region.logical_width.max(1.0);
+                let half = (region.logical_height * scale * 0.5).min(input.height * 0.04) * 0.55;
+                push_textured_rect_uv(
+                    &mut textured,
+                    stage_left,
+                    hit_y - half,
+                    stage_right,
+                    hit_y + half,
+                    region.uv,
+                    [1.0; 4],
+                    input.width,
+                    input.height,
+                );
+            }
         }
+        // Built-in theme, used only when no skin is loaded.
         None => {
             for (half, alpha) in [(9.0, 0.12), (5.0, 0.30), (1.5, 0.95)] {
                 push_rect(
@@ -237,20 +293,13 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         }
     }
 
-    // Small song-progress bar, centred on the left edge.
-    let (top, bottom) = (input.height * 0.35, input.height * 0.65);
-    let (left, right) = (input.width * 0.008, input.width * 0.013);
-    let filled = top + (bottom - top) * input.progress;
-    push_rect(&mut colored, left, top, right, bottom, [1.0, 1.0, 1.0, 0.18], input.width, input.height);
-    push_rect(&mut colored, left, top, right, filled, [1.0, 1.0, 1.0, 0.9], input.width, input.height);
-
     let note_height = (input.height * 0.022).max(8.0);
     let mut column_colors = [[0.0f32; 4]; 8];
     for (index, color) in column_colors.iter_mut().enumerate() {
         *color = column_color(index);
     }
 
-    let keys_under_notes = input.skin.map_or(false, |skin| skin.keys_under_notes);
+    let keys_under_notes = input.skin.is_some_and(|skin| skin.keys_under_notes);
 
     if let Some(skin) = input.skin {
         if keys_under_notes {
@@ -258,7 +307,14 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         }
     }
 
-    for (object_index, object) in input.beatmap.hit_objects.iter().enumerate() {
+    let objects = &input.beatmap.hit_objects;
+    let (first, end) = if let Some(ends) = preview_ends {
+        (ends.partition_point(|end| *end < input.current_time - 120.0),
+            objects.partition_point(|object| object.start_time() <= input.current_time + time_range + 200.0))
+    } else { (0, objects.len()) };
+    for (offset, object) in objects[first.min(end)..end].iter().enumerate() {
+        let object_index = first + offset;
+        if preview_ends.is_some() && object.end_time() < input.current_time { continue; }
         if input
             .runtime_objects
             .get(object_index)
@@ -342,7 +398,8 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
                 // masked while held. Without this, the head/body visibly passes
                 // through the hit line even though the hold is being hit and
                 // counted.
-                let head_locked = input
+                let head_locked = (preview_ends.is_some() && input.current_time >= hold.start_time)
+                    || input
                     .runtime_objects
                     .get(object_index)
                     .is_some_and(|runtime| match runtime {
@@ -526,7 +583,26 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         if !keys_under_notes {
             draw_skin_keys(&mut textured, input, skin, &layouts, playfield_bottom);
         }
+    }
 
+    // Reflect only playfield geometry, after its normal culling/hold masking.
+    // Timing, column mapping and judgement stay exactly the same. HUD glyphs
+    // are added afterwards so they remain upright.
+    if input.upscroll {
+        for vertex in &mut colored { vertex.position[1] = -vertex.position[1]; }
+        for vertex in &mut textured { vertex.position[1] = -vertex.position[1]; }
+    }
+
+    if preview_ends.is_some() { return Scene { colored, textured }; }
+
+    // The progress indicator is screen UI, not part of the scrolling field.
+    let (top, bottom) = (input.height * 0.35, input.height * 0.65);
+    let (left, right) = (input.width * 0.008, input.width * 0.013);
+    let filled = top + (bottom - top) * input.progress;
+    push_rect(&mut colored, left, top, right, bottom, [1.0, 1.0, 1.0, 0.18], input.width, input.height);
+    push_rect(&mut colored, left, top, right, filled, [1.0, 1.0, 1.0, 0.9], input.width, input.height);
+
+    if let Some(skin) = input.skin {
         let stage_center = (stage_left + stage_right) * 0.5;
         let stage_scale = (input.width / 1024.0).min(input.height / 768.0);
         draw_judgement(
@@ -610,7 +686,7 @@ fn draw_judgement(
     };
 
     let (alpha, size) = judgement_animation(age);
-    let center_y = playfield_top + skin.score_position * stage_scale;
+    let center_y = hud_y(input, playfield_top + skin.score_position * stage_scale);
     let width = region.logical_width * size * stage_scale;
     let height = region.logical_height * size * stage_scale;
 
@@ -666,7 +742,7 @@ fn draw_combo(
         .sum::<f32>()
         - overlap * (text.len().saturating_sub(1) as f32);
 
-    let center_y = playfield_top + skin.combo_position * stage_scale;
+    let center_y = hud_y(input, playfield_top + skin.combo_position * stage_scale);
     let mut cursor = stage_center - total_width * stage_scale * 0.5;
 
     for character in text.chars() {
@@ -689,6 +765,10 @@ fn draw_combo(
         );
         cursor += (region.logical_width - overlap) * stage_scale;
     }
+}
+
+fn hud_y(input: &SceneInput<'_>, downscroll_y: f32) -> f32 {
+    if input.upscroll { input.height - downscroll_y } else { downscroll_y }
 }
 
 fn draw_score_hud(vertices: &mut Vec<SkinVertex>, input: &SceneInput<'_>, skin: &Skin) {
@@ -984,6 +1064,149 @@ fn skin_image_height(column_width: f32, region: SkinRegion) -> f32 {
 
 fn time_to_y(time_offset: f64, hit_y: f32, playfield_top: f32, time_range: f64) -> f32 {
     hit_y - (time_offset as f32 / time_range as f32) * (hit_y - playfield_top)
+}
+
+#[cfg(test)]
+mod upscroll_tests {
+    use super::*;
+
+    fn preview_fixture(keys: usize) -> (crate::song_select::ChartDetail, crate::skin::LoadedSkin) {
+        let mut map = crate::load_game_source(None, None).unwrap().beatmap;
+        map.stages[0].columns = keys as i32;
+        let notes: Vec<_> = map.hit_objects.iter().map(|object| crate::song_select::PreviewNote {
+            start: object.start_time(), end: object.end_time(), column: object.column() as usize }).collect();
+        let mut last: f64 = 0.0;
+        let prefix_end: Vec<_> = notes.iter().map(|note| { last = last.max(note.end); last }).collect();
+        let detail = crate::song_select::ChartDetail { id: "test-preview".into(), keys,
+            stars: 1.0, hp: 5.0, notes, prefix_end, middle: last * 0.5, end: last, beatmap: map };
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        (detail, Skin::load(&folder, keys).unwrap())
+    }
+
+    #[test]
+    fn preview_uses_foxy_sprites_configured_speed_and_stays_bounded_with_transport_open() {
+        for keys in [4, 7] {
+            let (detail, loaded) = preview_fixture(keys);
+            for (width, height) in [(640.0_f32, 480.0_f32), (1366.0, 768.0), (2560.0, 1080.0)] {
+                let k = (width / 1366.0).min(height / 768.0);
+                let (ox, oy) = ((width - 1366.0 * k) * 0.5, (height - 768.0 * k) * 0.5);
+                for transport in [false, true] { for upscroll in [false, true] {
+                    let preview = build_chart_preview(&detail, 900.0, 29.0, upscroll,
+                        &loaded.skin, transport, width, height);
+                    assert!(!preview.colored.is_empty());
+                    assert!(!preview.textured.is_empty(), "must use Foxy sprite atlas, not fallback geometry");
+                    let positions: Vec<_> = preview.colored.iter().map(|v| v.position)
+                        .chain(preview.textured.iter().map(|v| v.position)).collect();
+                    for p in positions {
+                        let x = ((p[0] + 1.0) * width * 0.5 - ox) / k;
+                        let y = ((1.0 - p[1]) * height * 0.5 - oy) / k;
+                        assert!((751.99..=1342.01).contains(&x), "x={x}");
+                        assert!(y >= (if transport { 224.0 } else { 124.0 }) - 0.01 && y <= 474.01, "y={y}");
+                    }
+                    assert!(preview.textured.iter().all(|v| v.uv.iter().all(|n| n.is_finite() && *n >= 0.0 && *n <= 1.0)));
+                } }
+            }
+            let slow = build_chart_preview(&detail, 900.0, 20.0, false, &loaded.skin, false, 1366.0, 768.0);
+            let fast = build_chart_preview(&detail, 900.0, 29.0, false, &loaded.skin, false, 1366.0, 768.0);
+            let positions = |scene: &Scene| scene.textured.iter().map(|v| v.position).collect::<Vec<_>>();
+            assert_ne!(positions(&slow), positions(&fast));
+            let before = build_chart_preview(&detail, 3100.0, 29.0, false, &loaded.skin, false, 1366.0, 768.0);
+            let _forward = build_chart_preview(&detail, 7500.0, 29.0, false, &loaded.skin, false, 1366.0, 768.0);
+            let back = build_chart_preview(&detail, 3100.0, 29.0, false, &loaded.skin, false, 1366.0, 768.0);
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&before.textured), bytemuck::cast_slice::<_, u8>(&back.textured));
+        }
+    }
+
+    #[test]
+    fn preview_shares_gameplay_scroll_geometry_but_omits_all_hud_and_scoring() {
+        let (detail, loaded) = preview_fixture(4);
+        let mut input = SceneInput { upscroll: false, beatmap: &detail.beatmap, runtime_objects: &[],
+            current_time: 3100.0, scroll_speed: 29.0, pressed_columns: &[0],
+            width: 1024.0, height: 768.0, skin: Some(&loaded.skin), combo: 0,
+            combo_change_time: None, hold_active: false, judgement: None,
+            score: 0, accuracy: 0.0, progress: 0.0 };
+        let geometry = playfield_geometry(&input);
+        assert!((geometry.3 - compute_scroll_time(29.0)
+            * f64::from((768.0 - loaded.skin.hit_position) / (768.0 - DEFAULT_HIT_POSITION))).abs() < 0.001);
+        let preview = build_scene_inner(&input, Some(&detail.prefix_end));
+        input.score = 123456; input.accuracy = 0.79; input.combo = 123;
+        input.progress = 0.50; input.judgement = Some(JudgementVisual { result: HitResult::Great, time: 3100.0 });
+        let changed_hud = build_scene_inner(&input, Some(&detail.prefix_end));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&preview.textured), bytemuck::cast_slice::<_, u8>(&changed_hud.textured));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&preview.colored), bytemuck::cast_slice::<_, u8>(&changed_hud.colored));
+        let gameplay = build_scene(&input);
+        assert!(gameplay.colored.len() > preview.colored.len());
+        assert!(gameplay.textured.len() > preview.textured.len());
+    }
+
+    #[test]
+    fn notes_holds_and_receptors_mirror_but_hud_stays_upright() {
+        for columns in [4, 7] {
+            verify_direction(columns);
+        }
+    }
+
+    fn verify_direction(columns: usize) {
+        let mut game = crate::load_game_source(None, None).unwrap();
+        game.beatmap.stages[0].columns = columns as i32;
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skins/foxy2920");
+        let loaded = Skin::load(&folder, columns).unwrap();
+        for skin in [None, Some(&loaded.skin)] {
+            // Covers approaching notes, a hold, and its pinned held head.
+            let mut state = oztapm_engine::mania_play::ManiaPlayState::new(game.beatmap.clone());
+            state.press(0, 3000.0);
+            let mut input = SceneInput {
+                upscroll: false,
+                beatmap: &game.beatmap,
+                runtime_objects: state.objects(),
+                current_time: 3100.0,
+                scroll_speed: 29.0,
+                pressed_columns: &[0],
+                width: 1366.0,
+                height: 768.0,
+                skin,
+                combo: 0,
+                combo_change_time: None,
+                hold_active: true,
+                judgement: None,
+                score: 1234,
+                accuracy: 0.99,
+                progress: 0.3,
+            };
+            let down = build_scene(&input);
+            input.upscroll = true;
+            let up = build_scene(&input);
+            assert_eq!(down.colored.len(), up.colored.len());
+            assert_eq!(down.textured.len(), up.textured.len());
+            // The last 12 coloured vertices are the unmirrored progress bar.
+            let field_count = down.colored.len() - 12;
+            for (a, b) in down.colored.iter().zip(&up.colored).take(field_count) {
+                assert_eq!(a.position[0], b.position[0]);
+                assert_eq!(a.position[1], -b.position[1]);
+            }
+            for (a, b) in down.colored[field_count..].iter().zip(&up.colored[field_count..]) {
+                assert_eq!(a.position, b.position);
+            }
+            let mut mirrored = 0;
+            let mut upright = 0;
+            for (a, b) in down.textured.iter().zip(&up.textured) {
+                assert_eq!(a.uv, b.uv);
+                assert_eq!(a.position[0], b.position[0]);
+                if a.position[1] == -b.position[1] { mirrored += 1; }
+                else { assert_eq!(a.position[1], b.position[1]); upright += 1; }
+            }
+            if skin.is_some() {
+                assert!(mirrored > 0, "skinned notes and keys must reverse");
+                assert!(upright > 0, "score and accuracy must not be flipped");
+            }
+            let up_hit_y = hud_y(&input, playfield_geometry(&input).0);
+            assert!(up_hit_y < input.height * 0.5, "upscroll receptor is near the top");
+            let down_hit_y = playfield_geometry(&input).0;
+            let earlier = input.height - time_to_y(300.0, down_hit_y, 0.0, 1000.0);
+            let later = input.height - time_to_y(100.0, down_hit_y, 0.0, 1000.0);
+            assert!(later < earlier, "approaching notes move upward");
+        }
+    }
 }
 
 fn object_is_finished(runtime: &RuntimeObject, current_time: f64) -> bool {

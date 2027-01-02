@@ -391,7 +391,7 @@ mod tests {
 
         assert!(sample.bank_specified);
         assert!(sample.use_beatmap_samples);
-        assert_eq!(sample.editor_auto_bank, false);
+        assert!(!sample.editor_auto_bank);
         assert_eq!(
             sample.lookup_names(),
             vec![

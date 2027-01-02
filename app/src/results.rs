@@ -28,6 +28,7 @@ pub struct ResultsData {
     pub label: String,
     pub creator: String,
     pub auto: bool,
+    pub player: String,
     pub assets: Option<ResultsAssets>,
 }
 
@@ -242,9 +243,9 @@ fn read_asset(raws: &mut Vec<RawAsset>, id: AssetId, path: &Path) -> Result<()> 
     let hd = path.with_file_name(format!("{stem}@2x.png"));
     let scale = if hd.is_file() || stem.ends_with("@2x") { 2 } else { 1 };
     let path = if hd.is_file() { hd.as_path() } else { path };
-    let image = image::open(path)
-        .with_context(|| format!("open results image {}", path.display()))?
-        .to_rgba8();
+    let image = crate::content_safety::read_image(path)?;
+    anyhow::ensure!(raws.iter().map(|asset| asset.pixels.len()).sum::<usize>()
+        .saturating_add(image.as_raw().len()) <= 128 * 1024 * 1024, "results image memory budget");
     let mut image = image;
     if matches!(id, AssetId::Digit(_)) {
         let inked: Vec<u32> = image
@@ -377,7 +378,8 @@ fn build_skin_results_scene(
     ui.text(&title, 4.0, 2.0, 3.0, white);
     let creator = sanitize_label(&results.creator, 48);
     ui.text(&format!("BEATMAP BY {creator}"), 4.0, 28.0, 2.0, grey);
-    let played_by = if results.auto { "OSU!TOPUS" } else { "YOU" };
+    let player = sanitize_label(&results.player, 24);
+    let played_by = if results.auto { "OSU!TOPUS" } else { &player };
     ui.text(&format!("PLAYED BY {played_by}"), 4.0, 44.0, 2.0, grey);
 
     // Main score, zero-padded to seven digits like stable's standardised mode.
@@ -1016,30 +1018,6 @@ impl Ui {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loads_foxy_stable_results_assets() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("skins")
-            .join("foxy2920");
-        let loaded = load_results_assets(&folder, Some(ScoreRank::S))
-            .expect("load foxy2920 stable results assets");
-
-        assert_eq!(loaded.atlas.width, 2048);
-        assert_eq!(loaded.atlas.height, 1024);
-        assert!(loaded.images.panel.width > 1000.0);
-        assert!(loaded.images.rank.is_some());
-        assert!(loaded.images.label_300.width > 0.0);
-        assert!(loaded.images.label_300g.width > 0.0);
-        assert!(loaded.images.label_0.width > 0.0);
-        assert!(loaded.images.digits[0].width > 0.0);
-    }
-}
-
 fn glyph(character: char) -> [u8; 7] {
     match character {
         'A' => [
@@ -1211,5 +1189,29 @@ fn glyph(character: char) -> [u8; 7] {
             0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000,
         ],
         _ => [0b00000; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_foxy_stable_results_assets() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("skins")
+            .join("foxy2920");
+        let loaded = load_results_assets(&folder, Some(ScoreRank::S))
+            .expect("load foxy2920 stable results assets");
+
+        assert_eq!(loaded.atlas.width, 4096);
+        assert_eq!(loaded.atlas.height, 4096);
+        assert!(loaded.images.panel.width > 1000.0);
+        assert!(loaded.images.rank.is_some());
+        assert!(loaded.images.label_300.width > 0.0);
+        assert!(loaded.images.label_300g.width > 0.0);
+        assert!(loaded.images.label_0.width > 0.0);
+        assert!(loaded.images.digits[0].width > 0.0);
     }
 }
