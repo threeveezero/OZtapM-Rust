@@ -1,6 +1,4 @@
-# OZtapM Rust engine port
-
-This is a **separate Rust port of OZtapM's gameplay engine**. The C# OZtapM project is the source of truth and is left untouched.
+# OZtapM Rust engine port of osu!lazer
 
 The target is **osu!lazer gameplay parity**: for the supported rulesets, hits, misses, holds, judgement, scoring, and mods must behave like the lazer engine. Lazer's menus, editor, multiplayer, and unrelated shell are not the port target. OZtapM's own additions (the `foxy2920` skin, Auto mode, scroll speed, DT/HT speed controls, gameplay background brightness, resolution, and input/aspect settings) are required on top.
 
@@ -211,11 +209,3 @@ The client bundles `skins/foxy2920` and selects it by default (use `--skin PATH`
 - The hold body uses the actual `LNB`/`LNB-red` PNG content (downscaled from 138x40000 to 138x1024 for the atlas), preserving the skin's cyan/red colour and alpha edges instead of drawing a flat sampled colour.
 - The LNB top alpha fade is rendered using lazer's fixed 32,800-unit body-piece scale, so the long-note tail visibly fades just like the skin file. The body is split into a fade quad and a solid quad (or clipped to the fade slice for short holds). Offscreen holds/notes are culled before vertex generation.
 - When a skin sets `JudgementLine: 0`, the client hides its own judgement line like lazer. The skin's receptor ring remains the visible hit target.
-
-## Next layers
-
-1. Finish results-screen animations and the remaining stable result actions (health graph trace, replay/watch and interactive buttons).
-2. Lazer standard/taiko/catch rulesets and the remaining non-native conversion path.
-3. Remaining mods beyond the implemented NF/SD/PF and rate adjustment (mod-specific mania gameplay and score/rank effects).
-4. Gameplay background brightness, input/aspect settings, menus/song selection, and resolution persistence.
-5. Full ruleset/input parity validation against the C# lazer reference.
