@@ -1,4 +1,4 @@
-# OZtapM Rust engine port of osu!lazer
+# OZtapM Rust engine port of osu!lazer (mania only)
 
 The target is **osu!lazer gameplay parity**: for the supported rulesets, hits, misses, holds, judgement, scoring, and mods must behave like the lazer engine. Lazer's menus, editor, multiplayer, and unrelated shell are not the port target. OZtapM's own additions (the `foxy2920` skin, Auto mode, scroll speed, DT/HT speed controls, gameplay background brightness, resolution, and input/aspect settings) are required on top.
 
